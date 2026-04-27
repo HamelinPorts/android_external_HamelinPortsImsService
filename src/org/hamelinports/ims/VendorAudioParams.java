@@ -1,0 +1,51 @@
+package org.hamelinports.ims;
+
+import android.content.Context;
+import android.media.AudioManager;
+import android.os.SystemProperties;
+import android.util.Log;
+
+/**
+ * Vendor-specific AudioManager.setParameters keys some primary audio HALs
+ * require to wake the VoIP encode loop on call setup. Without them the HAL
+ * streams zero buffers even though the codec analog mic chain is fully wired.
+ *
+ * Behavior is gated by the read-only system property
+ * {@code ro.vendor.audio.requires_voip_start}: when "1", call enter/leave hooks
+ * push {@code sprd_voip_start=1} / {@code sprd_voip_start=0} via AudioManager.
+ * Other devices leave the property at its default and incur no calls.
+ */
+final class VendorAudioParams {
+    private static final String TAG = "HamelinPortsIms.VendorAudio";
+
+    private static final String PROP_REQUIRES_VOIP_START =
+            "ro.vendor.audio.requires_voip_start";
+    private static final String KEY_VOIP_START = "sprd_voip_start";
+
+    private VendorAudioParams() {}
+
+    /** Call before the AudioRecord/AudioTrack for IMS media is opened. */
+    static void enterImsCall(Context ctx) {
+        setVoipStart(ctx, true);
+    }
+
+    /** Call after the IMS media session is torn down. */
+    static void leaveImsCall(Context ctx) {
+        setVoipStart(ctx, false);
+    }
+
+    private static void setVoipStart(Context ctx, boolean on) {
+        if (!"1".equals(SystemProperties.get(PROP_REQUIRES_VOIP_START, "0"))) {
+            return;
+        }
+        try {
+            AudioManager am = ctx.getSystemService(AudioManager.class);
+            if (am == null) return;
+            String kv = KEY_VOIP_START + "=" + (on ? "1" : "0");
+            am.setParameters(kv);
+            Log.i(TAG, "setParameters(\"" + kv + "\")");
+        } catch (Exception e) {
+            Log.w(TAG, "setVoipStart(" + on + ") failed", e);
+        }
+    }
+}
