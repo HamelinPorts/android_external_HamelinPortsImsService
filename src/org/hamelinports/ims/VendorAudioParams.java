@@ -16,7 +16,7 @@ import android.util.Log;
  * Other devices leave the property at its default and incur no calls.
  */
 final class VendorAudioParams {
-    private static final String TAG = "HamelinPortsIms.VendorAudio";
+    private static final String TAG = "HPSVendorAudio";
 
     private static final String PROP_REQUIRES_VOIP_START =
             "ro.vendor.audio.requires_voip_start";
@@ -35,17 +35,20 @@ final class VendorAudioParams {
     }
 
     private static void setVoipStart(Context ctx, boolean on) {
-        if (!"1".equals(SystemProperties.get(PROP_REQUIRES_VOIP_START, "0"))) {
-            return;
-        }
+        String prop = SystemProperties.get(PROP_REQUIRES_VOIP_START, "0");
+        Log.i(TAG, "setVoipStart(" + on + ") prop=" + prop);
+        if (!"1".equals(prop)) return;
         try {
             AudioManager am = ctx.getSystemService(AudioManager.class);
-            if (am == null) return;
+            if (am == null) {
+                Log.w(TAG, "AudioManager null");
+                return;
+            }
             String kv = KEY_VOIP_START + "=" + (on ? "1" : "0");
             am.setParameters(kv);
-            Log.i(TAG, "setParameters(\"" + kv + "\")");
-        } catch (Exception e) {
-            Log.w(TAG, "setVoipStart(" + on + ") failed", e);
+            Log.i(TAG, "setParameters(\"" + kv + "\") OK");
+        } catch (Throwable t) {
+            Log.w(TAG, "setVoipStart(" + on + ") failed", t);
         }
     }
 }
