@@ -406,7 +406,6 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         } catch (Exception e) {
             Log.w(TAG, "MT setMode(IN_CALL) failed", e);
         }
-        VendorAudioParams.enterImsCall(mRegController.getContext());
         try {
             mImsMedia = new HamelinPortsImsMediaSession(mRegController.getContext(),
                     mRtpSocket, mRtcpSocket,
@@ -463,7 +462,6 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                 Log.w(TAG, "MT restoreMode failed", e);
             }
             mSavedAudioMode = AudioManager.MODE_INVALID;
-            VendorAudioParams.leaveImsCall(mRegController.getContext());
         }
         fireGoneOnce();
     }

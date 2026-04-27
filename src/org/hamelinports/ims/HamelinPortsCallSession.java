@@ -556,7 +556,6 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase {
                 Log.w(TAG, "MO restoreMode failed", e);
             }
             mSavedAudioMode = android.media.AudioManager.MODE_INVALID;
-            VendorAudioParams.leaveImsCall(mRegController.getContext());
         }
         /* Tell the MmTelFeature this session is gone so its
          * mActiveCall reference clears immediately — without this the
@@ -592,7 +591,6 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase {
         } catch (Exception e) {
             Log.w(TAG, "MO setMode(IN_COMMUNICATION) failed", e);
         }
-        VendorAudioParams.enterImsCall(mRegController.getContext());
         try {
             mImsMedia = new HamelinPortsImsMediaSession(mRegController.getContext(),
                     mRtpSocket, mRtcpSocket,
