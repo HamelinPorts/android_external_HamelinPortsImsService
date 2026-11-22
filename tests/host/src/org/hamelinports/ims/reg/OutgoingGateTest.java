@@ -30,7 +30,7 @@ public class OutgoingGateTest {
         for (Runnable r : due) r.run();
     }
 
-    // F1: an emergency call is never held.
+    // An emergency call is never held.
     @Test
     public void emergencyCallIsNeverDeferred() {
         for (boolean usable : new boolean[] {false, true}) {
@@ -52,7 +52,7 @@ public class OutgoingGateTest {
                 Decision.SEND, OutgoingGate.decideCall(false, false, false));
     }
 
-    // F2: a session that has not sent its INVITE does not hold the stack.
+    // A session that has not sent its INVITE does not hold the stack.
     @Test
     public void unsentCallDoesNotHoldTheStack() {
         assertFalse(OutgoingGate.callHoldsStack(true, false, false, false));
@@ -61,7 +61,7 @@ public class OutgoingGateTest {
         assertFalse(OutgoingGate.callHoldsStack(false, false, false, false));
     }
 
-    // R2-1(b): an emergency session holds the stack from its creation.
+    // An emergency session holds the stack from its creation.
     @Test
     public void emergencySessionHoldsTheStackBeforeItsInvite() {
         assertTrue(OutgoingGate.callHoldsStack(true, false, true, false));
@@ -69,7 +69,7 @@ public class OutgoingGateTest {
     }
 
     /**
-     * R2-1(b) scenario: a retry is due but its alarm has not fired; an
+     * A retry is due but its alarm has not fired; an
      * emergency call goes out on the still-valid binding. The fresh
      * registration that the alarm then finds due must wait for the call.
      */
@@ -90,7 +90,7 @@ public class OutgoingGateTest {
                 RegistrationState.Op.NONE, s.inFlight());
     }
 
-    // R2-1(a): a due fresh registration makes the binding unusable for normal MO.
+    // A due fresh registration makes the binding unusable for normal MO.
     @Test
     public void dueFreshRegistrationMakesBindingUnusable() {
         RegistrationState s = registeredWithRetryDue();
@@ -104,7 +104,7 @@ public class OutgoingGateTest {
     }
 
     /**
-     * R2-1(a) scenario: the user dials after the retry came due but before
+     * The user dials after the retry came due but before
      * its alarm fired. The call must wait for the fresh registration instead
      * of racing the teardown, and be released by its 200 OK.
      */
@@ -133,7 +133,7 @@ public class OutgoingGateTest {
         assertEquals(List.of("ready"), call.events);
     }
 
-    // R3-1: a retry held back by a call is not due before the hold ends.
+    // A retry held back by a call is not due before the hold ends.
     @Test
     public void dueTimeFollowsTheHold() {
         RegistrationState s = registeredWithRetryDue();
@@ -149,7 +149,7 @@ public class OutgoingGateTest {
         assertTrue(snap.isRenewalPending(holdUntil));
     }
 
-    // R3-1: the snapshot published right after beginFresh/invalidate blocks every MO request.
+    // The snapshot published right after beginFresh/invalidate blocks every MO request.
     @Test
     public void snapshotAfterBeginFreshBlocksEveryCall() {
         RegistrationState s = registeredWithRetryDue();
@@ -206,7 +206,7 @@ public class OutgoingGateTest {
         return s;
     }
 
-    // R2-2: the deadline alarm targets the earliest queued request.
+    // The deadline alarm targets the earliest queued request.
     @Test
     public void nextDeadlineIsTheEarliestQueued() {
         DeferredRequests q = new DeferredRequests();
@@ -223,7 +223,7 @@ public class OutgoingGateTest {
     }
 
     /**
-     * F2 scenario, following the controller: the binding has lapsed and the
+     * Following the controller: the binding has lapsed and the
      * user dials. The deferred call must get its fresh registration and be
      * released, not hold that registration back until it expires.
      */
@@ -260,7 +260,7 @@ public class OutgoingGateTest {
         assertEquals(List.of("ready"), call.events);
     }
 
-    // F3: a cancelled request never runs.
+    // A cancelled request never runs.
     @Test
     public void cancelledRequestNeverRuns() {
         DeferredRequests q = new DeferredRequests();
@@ -285,7 +285,7 @@ public class OutgoingGateTest {
         assertEquals(List.of("ready"), sms.events);
     }
 
-    // F4: the wait is bounded.
+    // The wait is bounded.
     @Test
     public void deferralExpiresAtTheBound() {
         assertTrue(OutgoingGate.MAX_DEFERRAL_MS <= 20 * S);
@@ -311,7 +311,7 @@ public class OutgoingGateTest {
         assertEquals(Decision.SEND, OutgoingGate.decideSms(true, false, false));
     }
 
-    // F6: a terminal failure drops late outcomes of the failed stack.
+    // A terminal failure drops late outcomes of the failed stack.
     @Test
     public void terminalFailureStartsANewGeneration() {
         RegistrationState s = new RegistrationState();
@@ -321,7 +321,7 @@ public class OutgoingGateTest {
         assertFalse(s.isCurrent(gen));
     }
 
-    // F7: a grant too short to keep alive is refused; anything else is used as granted.
+    // A grant too short to keep alive is refused; anything else is used as granted.
     @Test
     public void shortGrantIsRefused() {
         assertEquals(120, OutgoingGate.MIN_GRANTED_EXPIRES_SEC);
@@ -336,7 +336,7 @@ public class OutgoingGateTest {
     }
 
     /**
-     * F7 rationale: at the floor the renewal of one registration is never
+     * At the floor the renewal of one registration is never
      * held back by the fresh-attempt floor with the binding lapsed, so the
      * registration is continuous; one second below, a gap is unavoidable.
      */

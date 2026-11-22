@@ -10,6 +10,11 @@
 
 namespace hamelinports {
 
+/** Completely mask structured identifiers; do not expose even short prefixes. */
+inline std::string maskedLogValue(const std::string& value) {
+    return value.empty() ? "<empty>" : "<redacted>";
+}
+
 /** Runs of this many digits (an MSISDN or IMSI, with or without '+') are masked in free text. */
 constexpr size_t kMaskDigitRun = 7;
 
