@@ -1,6 +1,7 @@
 package org.hamelinports.ims.sip;
 
 import android.util.Log;
+import org.hamelinports.ims.LogPrivacy;
 
 /**
  * Per-slot wrapper around the native reSIProcate SIP stack.
@@ -34,7 +35,7 @@ public final class HamelinPortsSipStack {
             System.loadLibrary("hamelinports_ims_jni");
             sNativeAvailable = true;
         } catch (UnsatisfiedLinkError e) {
-            Log.w(TAG, "native bridge unavailable: " + e.getMessage());
+            Log.w(TAG, "native bridge unavailable: " + LogPrivacy.mask(e.getMessage()));
             sNativeAvailable = false;
         }
     }
@@ -70,6 +71,64 @@ public final class HamelinPortsSipStack {
     private static native void    nativeSetCellIdForPani(int slotId, String value);
     private static native void    nativeSetIwlanNodeIdForPani(int slotId, String value);
     private static native boolean nativeStartCall(int slotId, String targetUri, String sdpOffer);
+    private static native boolean nativeStartCallForSession(int slotId, long token,
+            String targetUri, String sdp, CallSessionListener listener);
+    private static native boolean nativeBindIncomingCall(int slotId, long token,
+            String callId, CallSessionListener listener);
+    private static native boolean nativeEndSession(int slotId, long token);
+    private static native boolean nativeDetachSession(int slotId, long token);
+    private static native boolean nativeFreezeSession(int slotId, long token, long generation, boolean frozen);
+    public boolean freezeSession(long token, long generation, boolean frozen) {
+        if (!sNativeAvailable) return false;
+        try { return nativeFreezeSession(mSlotId, token, generation, frozen); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean detachSession(long token) {
+        if (!sNativeAvailable) return false;
+        try { return nativeDetachSession(mSlotId, token); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    private static native boolean nativeModifySession(int slotId, long token, long operation, String sdp);
+    private static native boolean nativeAnswerSession(int slotId, long token, long operation, String sdp);
+    private static native boolean nativeRejectSessionOffer(int slotId, long token, long operation, int status);
+    public boolean rejectSessionOffer(long token, long operation, int status) {
+        if (!sNativeAvailable) return false;
+        try { return nativeRejectSessionOffer(mSlotId, token, operation, status); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    private static native boolean nativeCancelModification(int slotId, long token, long operation);
+
+    public boolean startCallForSession(long token, String target, String sdp, CallSessionListener listener) {
+        if (!sNativeAvailable) return false;
+        try { return nativeStartCallForSession(mSlotId, token, target, sdp, listener); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean bindIncomingCall(long token, String key, CallSessionListener listener) {
+        if (!sNativeAvailable) return false;
+        try { return nativeBindIncomingCall(mSlotId, token, key, listener); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean endSession(long token) {
+        if (!sNativeAvailable) return false;
+        try { return nativeEndSession(mSlotId, token); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean modifySession(long token, long op, String sdp) {
+        if (!sNativeAvailable) return false;
+        try { return nativeModifySession(mSlotId, token, op, sdp); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean answerSession(long token, long op, String sdp) {
+        if (!sNativeAvailable) return false;
+        try { return nativeAnswerSession(mSlotId, token, op, sdp); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean cancelModification(long token, long op) {
+        if (!sNativeAvailable) return false;
+        try { return nativeCancelModification(mSlotId, token, op); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+    public boolean recoverModification(long token, long op) { return cancelModification(token, op); }
     private static native void    nativeEndCall(int slotId);
     private static native boolean nativeEndCallByCallId(int slotId, String callId);
     private static native boolean nativeReinvite(int slotId, String sdpOffer);

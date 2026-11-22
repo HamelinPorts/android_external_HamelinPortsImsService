@@ -513,7 +513,7 @@ public class ImsRegistrationController {
                         mContext.getSystemService(android.telephony.TelephonyManager.class);
                 if (tm != null) tm.unregisterTelephonyCallback(mTelCallback);
             } catch (Exception e) {
-                Log.w(TAG, "unregisterTelephonyCallback failed", e);
+                Log.w(TAG, "unregisterTelephonyCallback failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             }
             mTelCallback = null;
         }
@@ -597,7 +597,7 @@ public class ImsRegistrationController {
             mCm.requestNetwork(req, mNetCallback, mHandler);
             return true;
         } catch (Exception e) {
-            Log.e(TAG, "requestNetwork failed", e);
+            Log.e(TAG, "requestNetwork failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             mNetCallback = null;
             return false;
         }
@@ -622,7 +622,7 @@ public class ImsRegistrationController {
             try {
                 feature.onImsPdnLost();
             } catch (Exception e) {
-                Log.w(TAG, "onImsPdnLost forwarding failed", e);
+                Log.w(TAG, "onImsPdnLost forwarding failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             }
         }
         mImsNetwork = null;
@@ -635,7 +635,7 @@ public class ImsRegistrationController {
     private void onImsPdnLinkProperties(Network n, LinkProperties lp) {
         List<InetAddress> pcscfs = lp.getPcscfServers();
         String iface = lp.getInterfaceName();
-        Log.i(TAG, "IMS PDN props: iface=" + iface + " pcscfs=" + pcscfs);
+        Log.i(TAG, "IMS PDN props: iface=" + iface + " pcscfCount=" + pcscfs.size());
         /* The callback outlives the running state while a de-REGISTER is
          * waited for; it must not start a registration then. */
         if (!mState.isRunning()) return;
@@ -683,7 +683,7 @@ public class ImsRegistrationController {
                     mHandler::post, mTelCallback);
             Log.i(TAG, "IMS PDN watchdog registered for subId=" + subId);
         } catch (Exception e) {
-            Log.w(TAG, "registerTelephonyCallback failed", e);
+            Log.w(TAG, "registerTelephonyCallback failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             mTelCallback = null;
         }
     }
@@ -1236,7 +1236,7 @@ public class ImsRegistrationController {
                     currentModemBridgeRat(), /*volte=*/ false, /*smsIp=*/ false,
                     /*video=*/ false, /*impuUri=*/ null);
         } catch (android.os.RemoteException e) {
-            Log.w(TAG, "modem-bridge dereg notify failed", e);
+            Log.w(TAG, "modem-bridge dereg notify failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
         }
     }
 
@@ -1316,7 +1316,7 @@ public class ImsRegistrationController {
             mModemBridge.sendPreference(mSlotId, /*volte=*/ true, /*video=*/ false,
                     /*smsOverIms=*/ true);
         } catch (android.os.RemoteException e) {
-            Log.w(TAG, "modem-bridge sendRegistration/Preference failed", e);
+            Log.w(TAG, "modem-bridge sendRegistration/Preference failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
         }
         armNextCheck();
         publishState();
@@ -1329,7 +1329,7 @@ public class ImsRegistrationController {
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        Log.w(TAG, "REGISTER failed/removed: " + statusCode + " " + reason
+        Log.w(TAG, "REGISTER failed/removed: " + statusCode + " " + LogPrivacy.mask(reason)
                 + " retryAfter=" + retryAfterSec + " fromWire=" + fromWire + " gen=" + gen);
         if (IwlanFallbackTracker.isLocalTransportFailure(statusCode, fromWire)) {
             onTransportFailure("local REGISTER " + statusCode);
@@ -1488,7 +1488,7 @@ public class ImsRegistrationController {
 
         int pcscfIdx = Math.min(mPcscfAttempt, pcscfs.size() - 1);
         InetAddress pcscf = pcscfs.get(pcscfIdx);
-        Log.i(TAG, "Attempting registration via reSIProcate to " + pcscf
+        Log.i(TAG, "Attempting registration via reSIProcate to " + LogPrivacy.mask(pcscf.getHostAddress())
                 + " (#" + (pcscfIdx + 1) + "/" + pcscfs.size() + ")");
         /* UE IPsec offer (TS 33.203 §7.2.1); its SPIs are replaced by the
          * reserved ones below. A refresh offers new parameters relative to it. */
@@ -1504,7 +1504,17 @@ public class ImsRegistrationController {
             localAddr = probe.getLocalAddress();
         } catch (Exception e) {
             IwlanFallbackTracker.ProbeResult result = probeResultOf(e);
-            Log.e(TAG, "couldn't determine local IP via P-CSCF probe (" + result + ")", e);
+            Log.e(TAG, "couldn't determine local IP via P-CSCF probe (" + result + ")");
+            if (result == IwlanFallbackTracker.ProbeResult.TIMED_OUT
+                    || result == IwlanFallbackTracker.ProbeResult.UNREACHABLE
+                    || result == IwlanFallbackTracker.ProbeResult.REFUSED) {
+                mPcscfAttempt = (mPcscfAttempt + 1) % pcscfs.size();
+                if (pcscfs.size() > 1) {
+                    Log.i(TAG, "P-CSCF probe " + result + ": switch (#" + (pcscfIdx + 1)
+                            + "/" + pcscfs.size() + ") -> (#" + (mPcscfAttempt + 1)
+                            + "/" + pcscfs.size() + ") for next attempt");
+                }
+            }
             if (IwlanFallbackTracker.isTransportFailure(result)) {
                 onTransportFailure("P-CSCF probe " + result);
             } else if (IwlanFallbackTracker.provesPath(result)) {
@@ -1513,7 +1523,7 @@ public class ImsRegistrationController {
             return false;
         }
         mFallback.onPathProven();
-        Log.i(TAG, "local IMS PDN address = " + localIp);
+        Log.i(TAG, "local IMS PDN address = " + LogPrivacy.mask(localIp));
 
         /* Inbound SPIs chosen by the kernel, so they cannot clash with another
          * SA on this host; the provider owns them from here, and every path

@@ -20,6 +20,13 @@ const ListenerMethodSpec kSpecs[] = {
     {kCall, "onFailure", "(ILjava/lang/String;)V", &ListenerMethodIds::callFailure},
     {kCall, "onAnswer", kAnswerSig, &ListenerMethodIds::callAnswer},
     {kCall, "onAnswerVideo", kAnswerSig, &ListenerMethodIds::callAnswerVideo},
+    {kCall, "onModificationResult", "(JII)V", &ListenerMethodIds::callModificationResult},
+    {kCall, "onModificationRecovery", "(JI)V", &ListenerMethodIds::callModificationRecovery},
+    {kCall, "onRemoteOffer", "(J[B)V", &ListenerMethodIds::callRemoteOffer},
+    {kCall, "onRemoteCommitted", "(JI)V", &ListenerMethodIds::callRemoteCommitted},
+    {kCall, "onNegotiatedDirection", "(I)V", &ListenerMethodIds::callNegotiatedDirection},
+    {kCall, "onNegotiatedVideoDirection", "(I)V", &ListenerMethodIds::callNegotiatedVideoDirection},
+    {kCall, "onSessionFrozen", "(J)V", &ListenerMethodIds::callSessionFrozen},
     /* (audioIp, audioPort, audioRtcp, audioPt, audioRate, audioCodec, audioFmtp,
      *  videoIp, videoPort, videoRtcp, videoPt, videoRate, videoCodec, videoFmtp) */
     {kCall, "onRemoteReinvite",
@@ -29,7 +36,7 @@ const ListenerMethodSpec kSpecs[] = {
     /* (callId, fromUri, remoteIp, remotePort, rtcpPort, pt, clockRate, codecName, fmtp) */
     {kIncoming, "onIncomingInvite",
      "(Ljava/lang/String;Ljava/lang/String;"
-     "Ljava/lang/String;IIIILjava/lang/String;Ljava/lang/String;)V",
+     "Ljava/lang/String;IIIILjava/lang/String;Ljava/lang/String;[B)V",
      &ListenerMethodIds::incomingInvite},
     {kIncoming, "onIncomingInviteVideo",
      "(Ljava/lang/String;Ljava/lang/String;IIIILjava/lang/String;Ljava/lang/String;)V",

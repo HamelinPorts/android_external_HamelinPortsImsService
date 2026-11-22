@@ -39,14 +39,156 @@ public final class HamelinPortsImsMediaVideoSession {
     private final Context mContext;
     private final DatagramSocket mRtpSocket;
     private final DatagramSocket mRtcpSocket;
-    private final String mRemoteIp;
-    private final int mRemoteRtpPort;
-    private final int mRemoteRtcpPort;
-    private final int mPayloadType;
-    private final int mClockRate;
-    private final String mCodecName;
-    private final String mFmtp;
-    private final int mDirection;        /* RtpConfig.MEDIA_DIRECTION_* */
+    private String mRemoteIp;
+    private int mRemoteRtpPort;
+    private int mRemoteRtcpPort;
+    private int mPayloadType;
+    private int mClockRate;
+    private String mCodecName;
+    private String mFmtp;
+    private int mDirection;
+    private final int mDirectionLimit;
+    private VideoConfig mConfig;
+    private VideoConfig mSentConfig;
+    private boolean mModifyInFlight;
+    private boolean mDirectionUncertain;
+    private long mGeneration;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private Runnable mDirectionDeadline;
+    private java.util.function.Consumer<Boolean> mDirectionResult;
+    private boolean mInitialDirectionPending;
+    private boolean mReplyDifferencesLogged;
+    private boolean mUsageExpired;
+    private ImsMediaManager mClosingManager;
+    private Runnable mRetirementDeadline;
+    private boolean mRetirementFailed;
+
+    /** Keep the existing sockets while the next modify applies negotiated transport changes. */
+    public synchronized void setRemoteEndpoint(String ip, int rtp, int rtcp, int payload,
+            int rate, String codec, String fmtp) {
+        mRemoteIp = ip;
+        mRemoteRtpPort = rtp;
+        mRemoteRtcpPort = rtcp;
+        mPayloadType = payload;
+        mClockRate = rate;
+        mCodecName = codec;
+        mFmtp = fmtp;
+        mConfig = buildVideoConfig(mDirection);
+    }
+
+    public void setDirection(int direction, java.util.function.Consumer<Boolean> result) {
+        setDirection(direction, result, true);
+    }
+
+    /** Initial service binding/opening may outlast a mid-call modification deadline. */
+    public void setInitialDirection(int direction, java.util.function.Consumer<Boolean> result) {
+        setDirection(direction, result, false);
+    }
+
+    /** A soft initial deadline fences replies while preserving an already applied graph. */
+    public synchronized void expireInitialDirection() {
+        mUsageExpired = true;
+        mModifyInFlight = false;
+        mSentConfig = null;
+        mInitialDirectionPending = false;
+        mDirectionResult = null;
+        if (mDirectionDeadline != null) mHandler.removeCallbacks(mDirectionDeadline);
+        mDirectionDeadline = null;
+    }
+
+    /** Close uncertain capture before recovery; a later direction waits for its close ACK. */
+    public synchronized boolean fenceForRecovery() {
+        expireInitialDirection();
+        if (mRetirementFailed) return false;
+        if (mClosingManager != null) return true;
+        return retireUsage(false);
+    }
+
+    private synchronized void setDirection(int direction, java.util.function.Consumer<Boolean> result,
+            boolean bounded) {
+        if (mDirectionResult != null) { result.accept(false); return; }
+        int effective = direction & mDirectionLimit;
+        mDirection = effective == 0 ? RtpConfig.MEDIA_DIRECTION_INACTIVE : effective;
+        mDirectionResult = result;
+        mInitialDirectionPending = !bounded;
+        if (!mStartRequested || mRetirementFailed) { finishDirection(false); return; }
+        if (bounded) {
+            mDirectionDeadline = () -> { synchronized (HamelinPortsImsMediaVideoSession.this) {
+                mDirectionUncertain = true;
+                mUsageExpired = true;
+                finishDirection(false);
+            }};
+            mHandler.postDelayed(mDirectionDeadline, 3500);
+        }
+        if (mClosingManager != null) return;
+        if (mUsageExpired) { retireUsageForRetry(); return; }
+        submitDirectionLocked();
+    }
+
+    private void retireUsageForRetry() {
+        retireUsage(true);
+    }
+
+    private boolean retireUsage(boolean reopen) {
+        ImsMediaManager previous = mManager;
+        ImsVideoSession previousSession = mSession;
+        mManager = null;
+        mSession = null;
+        mConnected = false;
+        ++mGeneration;
+        mModifyInFlight = false;
+        mSentConfig = null;
+        mDirectionUncertain = false;
+        mClosingManager = previousSession == null ? null : previous;
+        try {
+            if (previousSession != null) {
+                // Unbinding clears the service listener before its asynchronous close ACK.
+                mRetirementDeadline = () -> { synchronized (HamelinPortsImsMediaVideoSession.this) {
+                    if (mClosingManager != previous) return;
+                    mClosingManager = null;
+                    mRetirementDeadline = null;
+                    mRetirementFailed = true;
+                    releaseManager(previous);
+                    finishDirection(false);
+                } };
+                mHandler.postDelayed(mRetirementDeadline, 3000);
+                previous.closeSession(previousSession);
+            } else releaseManager(previous);
+        } catch (RuntimeException e) {
+            cancelRetirementDeadline();
+            mClosingManager = null;
+            mManager = previous;
+            mSession = previousSession;
+            finishDirection(false);
+            return false;
+        }
+        if (previousSession == null && reopen) { mUsageExpired = false; start(); }
+        return true;
+    }
+
+    private void cancelRetirementDeadline() {
+        if (mRetirementDeadline != null) mHandler.removeCallbacks(mRetirementDeadline);
+        mRetirementDeadline = null;
+    }
+
+    private void releaseManager(ImsMediaManager manager) {
+        if (manager == null) return;
+        try { manager.release(); }
+        catch (RuntimeException e) { Log.w(TAG, "Video media release failed"); }
+    }
+    private void finishDirection(boolean success) {
+        if (!success) {
+            mModifyInFlight = false;
+            mSentConfig = null;
+            if (mStartRequested) mUsageExpired = true;
+        }
+        mInitialDirectionPending = false;
+        java.util.function.Consumer<Boolean> callback = mDirectionResult;
+        mDirectionResult = null;
+        if (mDirectionDeadline != null) mHandler.removeCallbacks(mDirectionDeadline);
+        mDirectionDeadline = null;
+        if (callback != null) mExecutor.execute(() -> callback.accept(success));
+    }
 
     private final Executor mExecutor;
     private ImsMediaManager mManager;
@@ -76,24 +218,22 @@ public final class HamelinPortsImsMediaVideoSession {
         mCodecName = codecName;
         mFmtp = fmtp;
         mDirection = direction;
+        mDirectionLimit = direction & 3;
 
-        final Handler h = new Handler(Looper.getMainLooper());
-        mExecutor = h::post;
+        mExecutor = mHandler::post;
     }
 
     public synchronized void start() {
-        if (mManager != null) return;
-        Log.i(TAG, "HamelinPortsImsMediaVideoSession.start: binding ImsMediaManager "
-                + "(remote rtp=" + mRemoteRtpPort + "/rtcp=" + mRemoteRtcpPort
-                + " pt=" + mPayloadType + " " + mCodecName + "/" + mClockRate
-                + " fmtp=[" + mFmtp + "]"
-                + " dir=" + directionName(mDirection) + ")");
+        if (mManager != null || mClosingManager != null || mRetirementFailed) return;
+        Log.i(TAG, "Video media binding, direction=" + directionName(mDirection));
         mStartRequested = true;
+        final long generation = ++mGeneration;
         try {
             mManager = new ImsMediaManager(mContext, mExecutor, new ImsMediaManager.OnConnectedCallback() {
                 @Override public void onConnected() {
                     Log.i(TAG, "VideoImsMediaManager: onConnected — ready");
                     synchronized (HamelinPortsImsMediaVideoSession.this) {
+                        if (generation != mGeneration || !mStartRequested || mUsageExpired) return;
                         mConnected = true;
                         openVideoSessionLocked();
                     }
@@ -101,27 +241,40 @@ public final class HamelinPortsImsMediaVideoSession {
                 @Override public void onDisconnected() {
                     Log.w(TAG, "VideoImsMediaManager: onDisconnected");
                     synchronized (HamelinPortsImsMediaVideoSession.this) {
+                        if (generation != mGeneration) return;
                         mConnected = false;
                         mSession = null;
+                        mModifyInFlight = false;
+                        finishDirection(false);
                     }
                 }
             });
         } catch (Throwable t) {
-            Log.e(TAG, "VideoImsMediaManager bind failed", t);
+            Log.i(TAG, "VideoImsMediaManager bind failed");
             mManager = null;
+            finishDirection(false);
         }
     }
 
     public synchronized void stop() {
         mStartRequested = false;
+        ++mGeneration;
+        finishDirection(false);
+        mModifyInFlight = false;
+        mDirectionUncertain = false;
+        mUsageExpired = false;
+        cancelRetirementDeadline();
+        releaseManager(mClosingManager);
+        mClosingManager = null;
+        mRetirementFailed = false;
         if (mSession != null) {
             try { mManager.closeSession(mSession); }
-            catch (Throwable t) { Log.w(TAG, "video closeSession failed", t); }
+            catch (Throwable t) { Log.i(TAG, "video closeSession failed"); }
             mSession = null;
         }
         if (mManager != null) {
             try { mManager.release(); }
-            catch (Throwable t) { Log.w(TAG, "video release failed", t); }
+            catch (Throwable t) { Log.i(TAG, "video release failed"); }
             mManager = null;
         }
         mPreviewSurface = null;
@@ -137,7 +290,7 @@ public final class HamelinPortsImsMediaVideoSession {
         if (mSession != null && s != null) {
             Log.i(TAG, "video setPreviewSurface (session live)");
             try { mSession.setPreviewSurface(s); }
-            catch (Throwable t) { Log.w(TAG, "setPreviewSurface threw", t); }
+            catch (Throwable t) { Log.i(TAG, "setPreviewSurface threw"); }
         } else {
             Log.i(TAG, "video setPreviewSurface latched (session="
                     + (mSession != null) + ")");
@@ -149,7 +302,7 @@ public final class HamelinPortsImsMediaVideoSession {
         if (mSession != null && s != null) {
             Log.i(TAG, "video setDisplaySurface (session live)");
             try { mSession.setDisplaySurface(s); }
-            catch (Throwable t) { Log.w(TAG, "setDisplaySurface threw", t); }
+            catch (Throwable t) { Log.i(TAG, "setDisplaySurface threw"); }
         } else {
             Log.i(TAG, "video setDisplaySurface latched (session="
                     + (mSession != null) + ")");
@@ -157,9 +310,95 @@ public final class HamelinPortsImsMediaVideoSession {
     }
 
     private void openVideoSessionLocked() {
-        if (!mStartRequested || mManager == null) return;
+        if (!mStartRequested || mManager == null || mUsageExpired) return;
         if (mSession != null) return;
 
+        final VideoConfig video = buildVideoConfig(RtpConfig.MEDIA_DIRECTION_INACTIVE);
+        if (video == null) { finishDirection(false); return; }
+        final ImsMediaManager manager = mManager;
+        final long generation = mGeneration;
+        try { manager.openSession(mRtpSocket, mRtcpSocket,
+                ImsMediaSession.SESSION_TYPE_VIDEO, video, mExecutor,
+                new VideoSessionCallback() {
+                    @Override public void onOpenSessionSuccess(ImsMediaSession session) {
+                        synchronized (HamelinPortsImsMediaVideoSession.this) {
+                            if (!mStartRequested || mManager != manager || generation != mGeneration || mUsageExpired) {
+                                try { manager.closeSession(session); } catch (Throwable ignored) {}
+                                return;
+                            }
+                            if (!(session instanceof ImsVideoSession)) { finishDirection(false); return; }
+                            mSession = (ImsVideoSession) session;
+                            submitDirectionLocked();
+                            if (mPreviewSurface != null) {
+                                try { mSession.setPreviewSurface(mPreviewSurface); } catch (Throwable ignored) {}
+                            }
+                            if (mDisplaySurface != null) {
+                                try { mSession.setDisplaySurface(mDisplaySurface); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                    @Override public void onOpenSessionFailure(int error) {
+                        synchronized (HamelinPortsImsMediaVideoSession.this) {
+                            if (mManager == manager && generation == mGeneration) finishDirection(false);
+                        }
+                    }
+                    @Override public void onSessionClosed() {
+                        synchronized (HamelinPortsImsMediaVideoSession.this) {
+                            if (mClosingManager == manager) {
+                                cancelRetirementDeadline();
+                                mClosingManager = null;
+                                releaseManager(manager);
+                                if (mStartRequested && mDirectionResult != null) {
+                                    mUsageExpired = false;
+                                    start();
+                                }
+                            } else if (mManager == manager && generation == mGeneration) {
+                                mSession = null;
+                                mModifyInFlight = false;
+                                mSentConfig = null;
+                                finishDirection(false);
+                            }
+                        }
+                    }
+                    @Override public void onModifySessionResponse(VideoConfig config, int result) {
+                        synchronized (HamelinPortsImsMediaVideoSession.this) {
+                            if (!mStartRequested || mManager != manager || generation != mGeneration || mUsageExpired || mDirectionUncertain
+                                    || !mModifyInFlight || mSentConfig == null) return;
+                            VideoConfig sent = mSentConfig;
+                            mModifyInFlight = false;
+                            mSentConfig = null;
+                            if (!mReplyDifferencesLogged) {
+                                String fields = MediaConfigDifferences.between(sent, config);
+                                if (!fields.isEmpty()) {
+                                    mReplyDifferencesLogged = true;
+                                    Log.w(TAG, "Video media reply fields=" + fields);
+                                }
+                            }
+                            if (result != ImsMediaSession.RESULT_SUCCESS || config == null
+                                    || config.getMediaDirection() != sent.getMediaDirection()) {
+                                mUsageExpired = true;
+                                finishDirection(false);
+                                return;
+                            }
+                            mConfig = buildVideoConfig(mDirection);
+                            if (mConfig != null && !mConfig.equals(sent)) submitDirectionLocked();
+                            else finishDirection(mConfig != null);
+                        }
+                    }
+                }); } catch (RuntimeException e) { finishDirection(false); }
+    }
+
+    private void submitDirectionLocked() {
+        if (mSession == null || mModifyInFlight || mDirectionUncertain) return;
+        mConfig = buildVideoConfig(mDirection);
+        if (mConfig == null) { finishDirection(false); return; }
+        mSentConfig = mConfig;
+        mModifyInFlight = true;
+        try { mSession.modifySession(mSentConfig); }
+        catch (RuntimeException e) { mModifyInFlight = false; finishDirection(false); }
+    }
+
+    private VideoConfig buildVideoConfig(int direction) {
         /* Parse resolution hints from fmtp if present (imageattr /
          * max-fs). GSMA PRD IR.94 §6.2.1 default is 480p (640x480)
          * at 30fps for the common MMTel-video profile. Carrier may
@@ -181,19 +420,19 @@ public final class HamelinPortsImsMediaVideoSession {
         try {
             remote = InetAddress.getByName(stripZoneId(mRemoteIp));
         } catch (Exception e) {
-            Log.e(TAG, "video bad remote IP " + mRemoteIp, e);
-            return;
+            Log.i(TAG, "video bad remote IP");
+            return null;
         }
 
         final VideoConfig video = new VideoConfig.Builder()
-                .setMediaDirection(mDirection)
+                .setMediaDirection(direction)
                 .setAccessNetwork(AccessNetworkType.EUTRAN)
                 .setRemoteRtpAddress(new InetSocketAddress(remote, mRemoteRtpPort))
                 .setRtcpConfig(rtcp)
                 .setDscp((byte) 0)
                 .setRxPayloadTypeNumber((byte) mPayloadType)
                 .setTxPayloadTypeNumber((byte) mPayloadType)
-                .setSamplingRateKHz((byte) 90)         /* H.264 clock = 90 kHz */
+                .setSamplingRateKHz((byte) (mClockRate / 1000))
                 .setCodecType(VideoConfig.VIDEO_CODEC_AVC)
                 .setVideoMode(VideoConfig.VIDEO_MODE_RECORDING)
                 .setResolutionWidth(width)
@@ -201,58 +440,7 @@ public final class HamelinPortsImsMediaVideoSession {
                 .setFramerate(fps)
                 .setBitrate(bitrateKbps)
                 .build();
-
-        Log.i(TAG, "video openSession: codec=H264 "
-                + width + "x" + height + "@" + fps + " "
-                + bitrateKbps + "kbps direction="
-                + directionName(mDirection)
-                + " remote=" + remote.getHostAddress() + ":" + mRemoteRtpPort);
-
-        mManager.openSession(mRtpSocket, mRtcpSocket,
-                ImsMediaSession.SESSION_TYPE_VIDEO, video, mExecutor,
-                new VideoSessionCallback() {
-                    @Override
-                    public void onOpenSessionSuccess(ImsMediaSession session) {
-                        Log.i(TAG, "VideoSession opened: " + session);
-                        synchronized (HamelinPortsImsMediaVideoSession.this) {
-                            if (!mStartRequested) {
-                                try { mManager.closeSession(session); }
-                                catch (Throwable ignored) {}
-                                return;
-                            }
-                            if (session instanceof ImsVideoSession) {
-                                mSession = (ImsVideoSession) session;
-                                /* Surfaces were latched before open — apply now. */
-                                if (mPreviewSurface != null) {
-                                    try { mSession.setPreviewSurface(mPreviewSurface); }
-                                    catch (Throwable t) { Log.w(TAG, "setPreviewSurface deferred-apply threw", t); }
-                                }
-                                if (mDisplaySurface != null) {
-                                    try { mSession.setDisplaySurface(mDisplaySurface); }
-                                    catch (Throwable t) { Log.w(TAG, "setDisplaySurface deferred-apply threw", t); }
-                                }
-                            }
-                        }
-                    }
-                    @Override public void onOpenSessionFailure(int error) {
-                        Log.e(TAG, "VideoSession open FAILED: error=" + error);
-                    }
-                    @Override public void onModifySessionResponse(VideoConfig config, int result) {
-                        Log.i(TAG, "VideoSession modify response: result=" + result);
-                    }
-                    @Override public void onPeerDimensionChanged(int width, int height) {
-                        Log.i(TAG, "VideoSession peer dimension " + width + "x" + height);
-                    }
-                    @Override public void onFirstMediaPacketReceived(VideoConfig config) {
-                        Log.i(TAG, "VideoSession first RTP packet received");
-                    }
-                    @Override public void notifyBitrate(int bitrate) {
-                        Log.i(TAG, "VideoSession bitrate notify: " + bitrate);
-                    }
-                    @Override public void notifyVideoDataUsage(long bytes) {
-                        /* Called frequently — suppress to keep log clean. */
-                    }
-                });
+        return video;
     }
 
     private static String stripZoneId(String ip) {

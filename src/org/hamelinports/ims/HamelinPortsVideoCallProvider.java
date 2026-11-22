@@ -104,7 +104,7 @@ public final class HamelinPortsVideoCallProvider extends ImsVideoCallProvider {
 
     @Override
     public void onSetPauseImage(Uri uri) {
-        Log.i(TAG, "VideoProvider onSetPauseImage " + uri);
+        Log.i(TAG, "VideoProvider onSetPauseImage present=" + (uri != null));
         /* Pause-image overlay — imsmedia has VideoMode
          * VIDEO_MODE_PAUSE_IMAGE; wire when we have a need. */
     }

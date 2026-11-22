@@ -54,15 +54,135 @@ import java.net.InetSocketAddress;
  * guard in {@link HamelinPortsMmTelFeature#createCallSession} plus the
  * native single-{@code mActive} handle enforce this.
  */
-public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
+public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase implements org.hamelinports.ims.call.CallCoordinator.Session {
     private static final String TAG = HamelinPortsImsService.TAG;
+    private org.hamelinports.ims.call.CallCoordinator mCoordinator;
+    private int mNegotiatedVideoDirection;
+    private boolean mNativeBound;
+    private boolean mMediaStartDeferred;
+    private boolean mFrozenAccept;
+    private Runnable mFrozenActivation;
+    private Integer mDeferredTerminateReason;
+    private final android.os.Handler mCallbacks = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean mSrvccStarted;
+    private final CallHoldController mHold = new CallHoldController(new CallHoldController.Host() {
+        public HamelinPortsSipStack stack() { return mRegController.stack(); }
+        public ImsCallProfile profile() { return mProfile; }
+        public ImsCallSessionListener listener() { return mListener; }
+        public void applyDirection(int direction, java.util.function.Consumer<Boolean> result) {
+            if (mImsMedia == null) { result.accept(false); return; }
+            int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
+            mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setDirection(direction, success -> {
+                if (success && mImsMediaVideo != null) mImsMediaVideo.setDirection(direction & mNegotiatedVideoDirection, result);
+                else result.accept(success);
+            });
+        }
+        public void applyInitialDirection(int direction, java.util.function.Consumer<Boolean> result) {
+            if (mImsMedia == null) { result.accept(false); return; }
+            java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(mImsMediaVideo == null ? 1 : 2);
+            java.util.concurrent.atomic.AtomicBoolean reported = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.function.Consumer<Boolean> completed = success -> {
+                if (!success) {
+                    if (reported.compareAndSet(false, true)) result.accept(false);
+                } else if (remaining.decrementAndGet() == 0 && reported.compareAndSet(false, true)) result.accept(true);
+            };
+            int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
+            mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setInitialDirection(direction, completed);
+            if (mImsMediaVideo != null) mImsMediaVideo.setInitialDirection(direction & mNegotiatedVideoDirection, completed);
+        }
+        public String localSdpForRemoteOffer(String offer, String local) {
+            if (mRtpPort > 0) local = local.replaceAll("m=audio 0 ", "m=audio " + mRtpPort + " ");
+            if (mRtpPortVideo > 0) local = local.replaceAll("m=video 0 ", "m=video " + mRtpPortVideo + " ");
+            return local;
+        }
+        public boolean fenceMediaForRecovery() {
+            boolean audio = mImsMedia == null || mImsMedia.fenceForRecovery();
+            boolean video = mImsMediaVideo == null || mImsMediaVideo.fenceForRecovery();
+            return audio && video;
+        }
+        public void expireInitialDirection() {
+            if (mImsMedia != null) mImsMedia.expireInitialDirection();
+            if (mImsMediaVideo != null) mImsMediaVideo.expireInitialDirection();
+        }
+        public void updateRoute(int direction) { CommunicationRoute.update(mRegController.getContext(), mHold.token, direction != 0); }
+        public boolean hasNativeSession() { return mNativeBound; }
+        public boolean hasMediaSession() { return mImsMedia != null; }
+        public void mediaFailure() { terminate(ImsReasonInfo.CODE_LOCAL_INTERNAL_ERROR); }
+        public void remoteOperationTimeout() {
+            Log.w(TAG, "Remote negotiation timed out");
+            terminate(ImsReasonInfo.CODE_SIP_REQUEST_TIMEOUT);
+        }
+    }, this);
+    void attachCoordinator(org.hamelinports.ims.call.CallCoordinator coordinator) { mCoordinator = coordinator; }
+    synchronized void setLocalHoldAllowed(boolean allowed) { mHold.setAllowed(allowed); }
+    public boolean isEstablished() { return mState == State.ESTABLISHED; }
+    public boolean isTerminated() { return mCall.isTerminated(); }
+    @Override public synchronized void close() {
+        boolean report = mCall.endLocally();
+        if (mSrvccStarted) mRegController.stack().detachSession(mHold.token);
+        else if (mCall.isAccepted()) mRegController.stack().endSession(mHold.token);
+        else mRegController.stack().rejectIncomingCall(mCallId, 486);
+        mState = State.TERMINATED;
+        cleanup();
+        if (report && mListener != null) {
+            try { mListener.callSessionTerminated(new ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED, 0, "Session closed")); }
+            catch (RuntimeException ignored) { }
+        }
+    }
+    public boolean isHeld() { return mHold.held(); }
+    public synchronized void awaitSrvccFreeze(Runnable callback) { mHold.whenFrozen(() -> mCallbacks.post(callback)); }
+    public synchronized void awaitActivationReady(Runnable callback) { mHold.whenReady(() -> mCallbacks.post(callback)); }
+    public synchronized void holdForSwap(java.util.function.Consumer<Boolean> result) { mHold.request(true, ok -> mCallbacks.post(() -> result.accept(ok))); }
+    public synchronized void resumeForSwap(java.util.function.Consumer<Boolean> result) { mHold.request(false, ok -> mCallbacks.post(() -> result.accept(ok))); }
+    public synchronized void freezeForSrvcc(boolean frozen) {
+        mSrvccStarted = frozen;
+        if (!frozen && mDeferredTerminateReason != null) {
+            int reason = mDeferredTerminateReason;
+            mDeferredTerminateReason = null;
+            terminate(reason);
+            mHold.freeze(false);
+            return;
+        }
+        mHold.freeze(frozen);
+        if (!frozen && mFrozenActivation != null && !mCall.isTerminated()) {
+            Runnable activation = mFrozenActivation;
+            mFrozenActivation = null;
+            mCallbacks.post(activation);
+        }
+        if (!frozen && mFrozenAccept && !mCall.isTerminated()) {
+            mFrozenAccept = false;
+            startAcceptThread();
+        }
+        if (!frozen) startDeferredMediaIfReady();
+    }
+    public synchronized void silentHandover() {
+        if (!mCall.endLocally()) return;
+        mRegController.stack().detachSession(mHold.token);
+        mState = State.TERMINATED;
+        cleanup();
+        if (mListener != null) mListener.callSessionTerminated(new ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_HO_NOT_FEASIBLE, 0));
+    }
+    @Override public synchronized void hold(ImsStreamMediaProfile profile) { mHold.request(true, null); }
+    @Override public synchronized void resume(ImsStreamMediaProfile profile) {
+        if (mCoordinator == null) { mHold.request(false, null); return; }
+        mCallbacks.post(() -> mCoordinator.beforeResume(this,
+                () -> { synchronized (HamelinPortsIncomingCallSession.this) { mHold.request(false,
+                        ok -> mCallbacks.post(() -> mCoordinator.answerCompleted(this, ok))); } },
+                ok -> { synchronized (HamelinPortsIncomingCallSession.this) {
+                    if (!ok && mListener != null) mListener.callSessionResumeFailed(new ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_ILLEGAL_STATE, 0));
+                }}));
+    }
+
 
     private final ImsRegistrationController mRegController;
     private final ImsCallProfile mProfile;
     private final java.util.function.Consumer<HamelinPortsIncomingCallSession> mOnGone;
     private final String mCallId;
     private final String mFromUri;
-    private final RemoteAudio mRemote;
+    private RemoteAudio mRemote;
+    private final byte[] mOriginalOffer;
 
     private ImsCallSessionListener mListener;
     private DatagramSocket mRtpSocket;
@@ -73,6 +193,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
     /** Accepted / ended, and the one terminated report; see MtCallState. */
     private final MtCallState mCall = new MtCallState();
     private boolean mGoneFired = false;
+    private boolean mCleanedUp;
 
     /* Video state — populated by {@link #setRemoteVideo} when the
      *  incoming SDP offer included an m=video block. Sockets are
@@ -117,12 +238,20 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                                String callId, String fromUri,
                                RemoteAudio remote,
                                java.util.function.Consumer<HamelinPortsIncomingCallSession> onGone) {
+        this(regController, profile, callId, fromUri, remote, onGone, null);
+    }
+
+    HamelinPortsIncomingCallSession(ImsRegistrationController regController, ImsCallProfile profile,
+                               String callId, String fromUri, RemoteAudio remote,
+                               java.util.function.Consumer<HamelinPortsIncomingCallSession> onGone,
+                               byte[] originalOffer) {
         mRegController = regController;
         mProfile = profile;
         mCallId = callId;
         mFromUri = fromUri;
         mRemote = remote;
         mOnGone = onGone;
+        mOriginalOffer = originalOffer == null ? null : originalOffer.clone();
     }
 
     String getFromUri() { return mFromUri; }
@@ -133,8 +262,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
      *  video properly. */
     void setRemoteVideo(RemoteAudio video) {
         mRemoteVideo = video;
-        Log.i(TAG, "MT setRemoteVideo: " + video.ip + ":" + video.rtpPort
-                + " pt=" + video.payloadType + " " + video.codecName);
+        Log.i(TAG, "MT video offer received");
     }
 
     /** AOSP {@link ImsCallSessionImplBase#getCallId()} returns null
@@ -144,7 +272,8 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
      *  SIP Call-ID captured in {@code onIncomingInvite} so the
      *  framework can route the session end-to-end. */
     @Override
-    public String getCallId() { return mCallId; }
+    public String getCallId() { return Long.toString(mHold.token); }
+    String getNativeCallId() { return mCallId; }
 
     @Override
     public int getState() { return mState; }
@@ -160,8 +289,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
          * before the framework's accept() call arrives. */
         if (mCallId != null) {
             boolean ok = mRegController.stack().progressRinging(mCallId);
-            Log.i(TAG, "MT setListener: progressRinging ok=" + ok
-                    + " callId=" + mCallId);
+            Log.i(TAG, "MT progressRinging queued=" + ok);
         }
     }
 
@@ -185,29 +313,46 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
     }
 
     @Override
-    public void accept(int callType, ImsStreamMediaProfile profile) {
-        Log.i(TAG, "MT accept callType=" + callType + " callId=" + mCallId);
+    public synchronized void accept(int callType, ImsStreamMediaProfile profile) {
+        if (mCoordinator != null) {
+            mCallbacks.post(() -> mCoordinator.beforeAnswer(this, this::acceptAllowed, ok -> { if (!ok) activationFailed(); }));
+        } else acceptAllowed();
+    }
+
+    private synchronized void acceptAllowed() {
+        if (mSrvccStarted) { mFrozenActivation = this::acceptAllowed; return; }
+        Log.i(TAG, "MT accept");
         if (!mCall.accept()) return;
         mState = ImsCallSessionImplBase.State.ESTABLISHING;
+        startAcceptThread();
+    }
+
+    private synchronized void activationFailed() {
+        if (mSrvccStarted || mCall.isAccepted() || mCall.isTerminated()) return;
+        reject(ImsReasonInfo.CODE_LOCAL_CALL_DECLINE);
+    }
+
+    private void startAcceptThread() {
         new Thread(() -> {
             try {
                 doAccept();
             } catch (Exception e) {
-                Log.e(TAG, "MT accept failed", e);
-                fireGoneOnce();
+                Log.i(TAG, "MT accept failed");
                 if (!mCall.endLocally()) return;
                 mState = ImsCallSessionImplBase.State.TERMINATED;
+                mRegController.stack().rejectIncomingCall(mCallId, 488);
+                cleanup();
                 if (mListener != null) {
                     mListener.callSessionTerminated(new ImsReasonInfo(
-                            ImsReasonInfo.CODE_LOCAL_INTERNAL_ERROR, 0, e.getMessage()));
+                            ImsReasonInfo.CODE_LOCAL_INTERNAL_ERROR, 0, "Call setup failed"));
                 }
             }
         }, "HamelinPortsIms-mt").start();
     }
 
     @Override
-    public void reject(int reason) {
-        Log.i(TAG, "MT reject reason=" + reason + " callId=" + mCallId);
+    public synchronized void reject(int reason) {
+        Log.i(TAG, "MT reject reason");
         if (!mCall.endLocally()) {
             Log.i(TAG, "MT reject: call already ended — nothing to send or report");
             return;
@@ -217,7 +362,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         if (mCallId != null) {
             mRegController.stack().rejectIncomingCall(mCallId, sipCode);
         }
-        fireGoneOnce();
+        cleanup();
         if (mListener != null) {
             mListener.callSessionTerminated(new ImsReasonInfo(
                     ImsReasonInfo.CODE_USER_TERMINATED, sipCode, "MT rejected"));
@@ -230,7 +375,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
      *  {@code callSessionTerminated} with
      *  {@code CODE_LOCAL_NETWORK_NO_SERVICE}, skip the SIP BYE
      *  (sockets already dead). */
-    void handleImsPdnLost() {
+    synchronized void handleImsPdnLost() {
         if (!mCall.endLocally()) return;
         mState = ImsCallSessionImplBase.State.TERMINATED;
         Log.w(TAG, "MT handleImsPdnLost — terminating call locally");
@@ -241,7 +386,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                         ImsReasonInfo.CODE_LOCAL_NETWORK_NO_SERVICE, 0,
                         "IMS bearer lost mid-call"));
             } catch (Exception e) {
-                Log.w(TAG, "callSessionTerminated threw", e);
+                Log.i(TAG, "callSessionTerminated threw");
             }
         }
     }
@@ -255,18 +400,17 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
      *  the per-call {@link CallSessionListener} wired in
      *  {@link #doAccept}; firing {@code callSessionTerminated} again
      *  from here would be a redundant notification. */
-    void handleRemoteCancel(int nativeReason) {
+    synchronized void handleRemoteCancel(int nativeReason) {
         if (mCall.isTerminated()) return;
         if (mCall.isAccepted()) {
             Log.i(TAG, "MT handleRemoteCancel post-accept — deferring to"
                     + " CallSessionListener.onTerminated, nativeReason="
-                    + nativeReason + " callId=" + mCallId);
+                    + nativeReason);
             return;
         }
         if (!mCall.endLocally()) return;
         mState = ImsCallSessionImplBase.State.TERMINATED;
-        Log.i(TAG, "MT handleRemoteCancel nativeReason=" + nativeReason
-                + " callId=" + mCallId);
+        Log.i(TAG, "MT remote cancel");
         fireGoneOnce();
         if (mListener != null) {
             mListener.callSessionTerminated(new ImsReasonInfo(
@@ -276,9 +420,9 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
     }
 
     @Override
-    public void terminate(int reason) {
-        Log.i(TAG, "MT terminate reason=" + reason + " callId=" + mCallId
-                + " accepted=" + mCall.isAccepted());
+    public synchronized void terminate(int reason) {
+        if (mSrvccStarted) { mDeferredTerminateReason = reason; return; }
+        Log.i(TAG, "MT terminate reason");
         if (!mCall.isAccepted()) {
             /* Pre-accept terminate = reject. Frameworks use this for
              * missed-call timeouts. */
@@ -296,10 +440,10 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
          * eventually times us out on RTCP silence (~8 s). Target this
          * dialog explicitly by Call-ID. */
         try {
-            boolean sent = mRegController.stack().endCallByCallId(mCallId);
-            Log.i(TAG, "MT BYE queued=" + sent + " callId=" + mCallId);
+            boolean sent = mRegController.stack().endSession(mHold.token);
+            Log.i(TAG, "MT BYE queued=" + sent);
         } catch (Exception e) {
-            Log.w(TAG, "endCallByCallId failed", e);
+            Log.i(TAG, "endCallByCallId failed");
         }
         /* Fire callSessionTerminated synchronously so Telecom drops the
          * connection immediately — the SIP BYE goes in parallel but
@@ -307,19 +451,20 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
          * network to round-trip. Mark state TERMINATED so the late
          * onTerminated upcall sees we already reported. */
         mState = ImsCallSessionImplBase.State.TERMINATED;
+        cleanup();
         if (mListener != null) {
             try {
                 mListener.callSessionTerminated(new ImsReasonInfo(
-                        ImsReasonInfo.CODE_USER_TERMINATED, 0,
-                        "MT local hangup"));
+                        reason, 0, "Call terminated"));
             } catch (Exception e) {
-                Log.w(TAG, "callSessionTerminated threw", e);
+                Log.i(TAG, "callSessionTerminated threw");
             }
         }
-        cleanup();
     }
 
-    private void doAccept() throws Exception {
+    private synchronized void doAccept() throws Exception {
+        if (mCall.isTerminated()) return;
+        if (mSrvccStarted) { mFrozenAccept = true; return; }
         /* Allocate local RTP/RTCP on the IMS PDN's global IPv6.
          * Same pattern as HamelinPortsCallSession.doOutgoingCall — bind
          * explicitly (not :: wildcard) so the SDP c= line carries
@@ -338,8 +483,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         mRtpPort = mRtpSocket.getLocalPort();
         mRtcpPort = mRtcpSocket.getLocalPort();
         String localIp = stripScope(bindAddr.getHostAddress());
-        Log.i(TAG, "MT RTP allocated: " + localIp + ":" + mRtpPort
-                + " RTCP:" + mRtcpPort);
+        Log.i(TAG, "MT RTP allocated");
 
         /* Allocate a second pair for video when the incoming offer
          * had a video m-line. Sockets get owned by the video
@@ -361,17 +505,36 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         /* Hook ourselves as the call-session listener for the live
          * dialog. Same global-listener pattern MO uses; safe because
          * only one call is active. */
-        mRegController.stack().setCallSessionListener(new CallSessionListener() {
+        CallSessionListener nativeListener = new org.hamelinports.ims.sip.SerialCallSessionListener(mCallbacks::post, HamelinPortsIncomingCallSession.this, new CallSessionListener() {
+            @Override public void onModificationResult(long op, int status, int direction) { mHold.result(op, status, direction); }
+            @Override public void onModificationRecovery(long op, int status) { mHold.recoveryStarted(op, status); }
+            @Override public void onRemoteOffer(long op, byte[] sdp) { mHold.remoteOffer(op, sdp); }
+            @Override public void onRemoteCommitted(long op, int direction) { mHold.remoteCommitted(op, direction); }
+            @Override public void onNegotiatedDirection(int direction) { mHold.negotiated(direction); }
+            @Override public void onNegotiatedVideoDirection(int direction) { mNegotiatedVideoDirection = direction & 3; startDeferredMediaIfReady(); }
+            @Override public void onSessionFrozen(long generation) { mHold.frozenAcknowledged(generation); }
             @Override public void onProvisional(int code, String reason) { /* MT doesn't receive these */ }
             @Override public void onAnswer(String remoteIp, int remoteRtpPort,
                                            int remoteRtcpPort, int pt,
                                            int clockRate, String codecName,
-                                           String fmtp) { /* only MO path fires */ }
+                                           String fmtp) {
+                if (mCall.isTerminated()) return;
+                if ("0.0.0.0".equals(remoteIp) && mRemote != null && !"0.0.0.0".equals(mRemote.ip)) return;
+                mRemote = new RemoteAudio(remoteIp, remoteRtpPort, remoteRtcpPort, pt, clockRate, codecName, fmtp);
+                if (mImsMedia != null) mImsMedia.setRemoteEndpoint(remoteIp, remoteRtpPort, remoteRtcpPort, pt, clockRate, codecName, fmtp);
+                if (mHold.sdp() != null) mHold.setSdp(HamelinPortsCallSession.negotiatedAudioSdp(mHold.sdp(), pt, clockRate, codecName, fmtp));
+            }
+            @Override public void onAnswerVideo(String ip, int port, int rtcp, int payload, int rate, String codec, String fmtp) {
+                if (mCall.isTerminated()) return;
+                mRemoteVideo = new RemoteAudio(ip, port, rtcp, payload, rate, codec, fmtp);
+                if (mImsMediaVideo != null) mImsMediaVideo.setRemoteEndpoint(ip, port, rtcp, payload, rate, codec, fmtp);
+            }
             @Override public void onConnected(int code, String reason) {
                 MtCallState.Action action = mCall.onConnected();
                 Log.i(TAG, "MT onConnected (our 200 OK sent) -> " + action);
                 if (action != MtCallState.Action.ESTABLISH) return;
                 mState = ImsCallSessionImplBase.State.ESTABLISHED;
+                mHold.established();
                 if (mListener != null) {
                     mListener.callSessionInitiated(mProfile);
                 }
@@ -379,27 +542,27 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
             }
             @Override public void onTerminated(int reasonCode, String reason) {
                 MtCallState.Action action = mCall.onTerminated();
-                Log.i(TAG, "MT onTerminated: " + reasonCode + " " + reason + " -> " + action);
+                Log.i(TAG, "MT onTerminated");
                 if (action != MtCallState.Action.TERMINATE) return;
                 mState = ImsCallSessionImplBase.State.TERMINATED;
                 cleanup();
                 if (mListener != null) {
                     mListener.callSessionTerminated(new ImsReasonInfo(
-                            ImsReasonInfo.CODE_USER_TERMINATED, reasonCode, reason));
+                            reasonCode == 408 ? ImsReasonInfo.CODE_SIP_REQUEST_TIMEOUT
+                                    : reasonCode == 4 ? ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE
+                                    : ImsReasonInfo.CODE_USER_TERMINATED, reasonCode, reason));
                 }
             }
             @Override public void onFailure(int code, String reason) {
                 MtCallState.Action action = mCall.onFailure(code);
                 if (action == MtCallState.Action.REFUSE) {
-                    Log.e(TAG, "MT onFailure with non-failure status " + code + " " + reason
-                            + " — misdirected upcall, ignored");
+                    Log.i(TAG, "MT onFailure with non-failure status");
                     return;
                 }
-                Log.w(TAG, "MT onFailure: " + code + " " + reason + " -> " + action);
+                Log.i(TAG, "MT onFailure");
                 if (action == MtCallState.Action.NONE) return;
                 if (action == MtCallState.Action.END_DIALOG_AND_TERMINATE) {
-                    boolean sent = mRegController.stack().endCallByCallId(mCallId);
-                    Log.i(TAG, "MT BYE after failure queued=" + sent + " callId=" + mCallId);
+                    mRegController.stack().endSession(mHold.token);
                 }
                 mState = ImsCallSessionImplBase.State.TERMINATED;
                 cleanup();
@@ -409,9 +572,15 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                 }
             }
         });
+        if (!mRegController.stack().bindIncomingCall(mHold.token, mCallId, nativeListener)) throw new IllegalStateException("incoming session unavailable");
+        mNativeBound = true;
 
         String sdp = buildAnswerSdp(localIp, mRtpPort, mRtcpPort, mRemote,
-                mRemoteVideo, mRtpPortVideo, mRtcpPortVideo);
+                mRemoteVideo, mRtpPortVideo, mRtcpPortVideo,
+                mOriginalOffer == null ? null : org.hamelinports.ims.call.SdpNegotiation.decodeUtf8(mOriginalOffer));
+        if (mCall.isTerminated()) { cleanup(); return; }
+        mHold.setSdp(sdp);
+        sdp = mHold.sdp();
         boolean ok = mRegController.stack().acceptIncomingCall(mCallId, sdp);
         Log.i(TAG, "MT accept: acceptIncomingCall ok=" + ok);
         if (!ok) {
@@ -419,10 +588,19 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         }
     }
 
-    private void startMediaEngine() {
+    private synchronized void startDeferredMediaIfReady() {
+        if (!mMediaStartDeferred || mSrvccStarted || mRemote == null || mCall.isTerminated()) return;
+        mMediaStartDeferred = false;
+        startMediaEngine();
+    }
+
+    private synchronized void startMediaEngine() {
+        if (mCall.isTerminated()) return;
+        if (mSrvccStarted) { mMediaStartDeferred = true; return; }
         if (mImsMedia != null) return;
         if (mRtpSocket == null || mRtpSocket.isClosed()) {
             Log.w(TAG, "MT onConnected but RTP socket is closed");
+            terminate(ImsReasonInfo.CODE_LOCAL_INTERNAL_ERROR);
             return;
         }
         // AudioManager mode is owned by Telecom: with
@@ -431,10 +609,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         // VoipCallFocusState directly on call activation, and the
         // global mode is MODE_IN_COMMUNICATION before this point.
         //
-        // For BT headset routing, see the matching applyCommunicationRoute
-        // path in HamelinPortsCallSession.startMediaEngine — same
-        // rationale applies on MT, including the stream-first /
-        // route-second ordering for the BT_SCO PCM pre-warm window.
+        // CommunicationRoute retains process ownership and headset preference.
         try {
             mImsMedia = new HamelinPortsImsMediaSession(mRegController.getContext(),
                     mRtpSocket, mRtcpSocket,
@@ -442,10 +617,11 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                     mRemote.payloadType, mRemote.clockRate,
                     mRemote.codecName, mRemote.fmtp);
             mImsMedia.start();
+
         } catch (Exception e) {
-            Log.e(TAG, "MT imsmedia audio engine start failed", e);
+            Log.i(TAG, "MT imsmedia audio engine start failed");
         }
-        applyCommunicationRoute("MT");
+        CommunicationRoute.update(mRegController.getContext(), mHold.token, mHold.direction() != 0);
         /* MT C.5 — when the incoming offer carried video, open a
          * parallel SESSION_TYPE_VIDEO imsmedia session using the
          * sockets allocated in doAccept. No VideoCallProvider yet
@@ -463,14 +639,34 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                         mRemoteVideo.codecName, mRemoteVideo.fmtp,
                         dir);
                 mImsMediaVideo.start();
+
                 Log.i(TAG, "MT imsmedia video session started");
             } catch (Exception e) {
-                Log.e(TAG, "MT imsmedia video engine start failed", e);
+                Log.i(TAG, "MT imsmedia video engine start failed");
             }
         }
+            mHold.initialMedia( ok -> mCallbacks.post(() -> {
+                synchronized (HamelinPortsIncomingCallSession.this) {
+                    if (mCall.isTerminated()) return;
+                    if (ok == CallHoldController.InitialMediaResult.FAILED) terminate(ImsReasonInfo.CODE_LOCAL_INTERNAL_ERROR);
+                    else {
+                        if (ok == CallHoldController.InitialMediaResult.UNCONFIRMED) Log.w(TAG, "Initial media confirmation timed out");
+                        if (mCoordinator != null) mCallbacks.post(() -> mCoordinator.answerCompleted(HamelinPortsIncomingCallSession.this, true));
+                    }
+                }
+            }));
     }
 
-    private void cleanup() {
+    private synchronized void cleanup() {
+        if (mCleanedUp) return;
+        mCleanedUp = true;
+        mDeferredTerminateReason = null;
+        mMediaStartDeferred = false;
+        mNativeBound = false;
+        mFrozenAccept = false;
+        mFrozenActivation = null;
+        mHold.end();
+        if (mCoordinator != null) mCallbacks.post(() -> mCoordinator.answerCompleted(this, false));
         if (mImsMedia != null) { mImsMedia.stop(); mImsMedia = null; }
         if (mImsMediaVideo != null) { mImsMediaVideo.stop(); mImsMediaVideo = null; }
         if (mRtpSocket != null) { mRtpSocket.close(); mRtpSocket = null; }
@@ -478,66 +674,17 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         if (mRtpSocketVideo != null) { mRtpSocketVideo.close(); mRtpSocketVideo = null; }
         if (mRtcpSocketVideo != null) { mRtcpSocketVideo.close(); mRtcpSocketVideo = null; }
         // Release any communication-device pin we installed in
-        // applyCommunicationRoute (MT side). Same rationale as in
+        // CommunicationRoute on MT. Same rationale as in
         // HamelinPortsCallSession.cleanup.
-        try {
-            android.media.AudioManager am = mRegController.getContext()
-                    .getSystemService(android.media.AudioManager.class);
-            if (am != null) {
-                am.clearCommunicationDevice();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "MT clearCommunicationDevice failed", e);
-        }
+        CommunicationRoute.release(mRegController.getContext(), mHold.token);
         fireGoneOnce();
-    }
-
-    /**
-     * MT counterpart to HamelinPortsCallSession.applyCommunicationRoute —
-     * see that method for the full rationale.
-     */
-    private void applyCommunicationRoute(String tag) {
-        try {
-            android.media.AudioManager am = mRegController.getContext()
-                    .getSystemService(android.media.AudioManager.class);
-            if (am == null) return;
-
-            android.media.AudioDeviceInfo current = am.getCommunicationDevice();
-            android.media.AudioDeviceInfo target = null;
-            for (android.media.AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
-                int t = d.getType();
-                if (t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                        || t == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET) {
-                    target = d;
-                    break;
-                }
-            }
-            if (target == null) {
-                Log.i(TAG, tag + " no BT comm device available; current="
-                        + (current == null ? "null" : "type=" + current.getType()
-                                + " " + current.getProductName()));
-                return;
-            }
-            if (current != null && current.getId() == target.getId()) {
-                Log.i(TAG, tag + " comm device already on BT: type=" + current.getType()
-                        + " " + current.getProductName());
-                return;
-            }
-            boolean ok = am.setCommunicationDevice(target);
-            Log.i(TAG, tag + " setCommunicationDevice(type=" + target.getType()
-                    + " " + target.getProductName() + ") = " + ok
-                    + " (was: " + (current == null ? "null"
-                            : "type=" + current.getType()) + ")");
-        } catch (Exception e) {
-            Log.w(TAG, tag + " applyCommunicationRoute failed", e);
-        }
     }
 
     private synchronized void fireGoneOnce() {
         if (mGoneFired) return;
         mGoneFired = true;
         if (mOnGone != null) {
-            try { mOnGone.accept(this); } catch (Throwable ignored) {}
+            mCallbacks.post(() -> { try { mOnGone.accept(this); } catch (Throwable ignored) {} });
         }
     }
 
@@ -564,7 +711,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                                          int rtpPort, int rtcpPort,
                                          RemoteAudio remote,
                                          RemoteAudio video,
-                                         int videoRtpPort, int videoRtcpPort) {
+                                         int videoRtpPort, int videoRtcpPort, String offeredSdp) {
         String addrType = localIp.contains(":") ? "IP6" : "IP4";
         StringBuilder sb = new StringBuilder();
         sb.append("v=0\r\n");
@@ -572,13 +719,8 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
         sb.append("s=-\r\n");
         sb.append("c=IN ").append(addrType).append(" ").append(localIp).append("\r\n");
         sb.append("t=0 0\r\n");
-        /* Keep only the codec the offer selected + telephone-event —
-         * sufficient for a legal audio answer. */
         sb.append("m=audio ").append(rtpPort)
-                .append(" RTP/AVP ").append(remote.payloadType);
-        /* Advertise telephone-event on 97 as a courtesy — some
-         * carriers require DTMF over RFC 4733 post-answer. */
-        sb.append(" 97\r\n");
+                .append(" RTP/AVP ").append(remote.payloadType).append("\r\n");
         sb.append("a=rtcp:").append(rtcpPort).append("\r\n");
         sb.append("a=rtpmap:").append(remote.payloadType).append(" ")
                 .append(remote.codecName).append("/").append(remote.clockRate).append("\r\n");
@@ -586,8 +728,6 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
             sb.append("a=fmtp:").append(remote.payloadType).append(" ")
                     .append(remote.fmtp).append("\r\n");
         }
-        sb.append("a=rtpmap:97 telephone-event/").append(remote.clockRate).append("\r\n");
-        sb.append("a=fmtp:97 0-15\r\n");
         sb.append("a=sendrecv\r\n");
         sb.append("a=ptime:20\r\n");
         sb.append("a=maxptime:240\r\n");
@@ -607,7 +747,8 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
             }
             sb.append("a=sendrecv\r\n");
         }
-        return sb.toString();
+        return org.hamelinports.ims.call.SdpNegotiation.withAudioCodecAndEvents(sb.toString(),
+                remote.payloadType, remote.clockRate, remote.codecName, remote.fmtp, offeredSdp);
     }
 
     private static String stripScope(String ip) {
@@ -631,7 +772,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase {
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "pickImsLocalIpv6 failed", e);
+            Log.i(TAG, "pickImsLocalIpv6 failed");
         }
         return null;
     }

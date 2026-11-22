@@ -2,6 +2,7 @@ package org.hamelinports.ims.net;
 
 import android.os.SystemClock;
 import android.util.Log;
+import org.hamelinports.ims.LogPrivacy;
 
 /**
  * Workaround for kernels where xfrm output re-route doesn't carry the
@@ -17,9 +18,9 @@ public final class EspRoutingFix {
                     "ip", "-6", "rule", "add", "from", localIpv6 + "/128",
                     "lookup", "rmnet1", "prio", "9000"
             }).waitFor();
-            Log.i(TAG, "ESP routing rule added for " + localIpv6);
+            Log.i(TAG, "ESP routing rule added for " + LogPrivacy.mask(localIpv6));
         } catch (Exception e) {
-            Log.w(TAG, "ESP routing rule failed (may already exist)", e);
+            Log.w(TAG, "ESP routing rule failed (may already exist)");
         }
     }
 
@@ -63,10 +64,10 @@ public final class EspRoutingFix {
                 android.os.SystemProperties.set(p + "server_spis", String.format("0x%08x", serverSpiS));
                 android.os.SystemProperties.set(p + "trigger", requestStamp());
                 Log.i(TAG, "xfrm 4-policy trigger set: slot=" + slotId + " "
-                        + pcscfIpv6 + "[" + pcscfPortC + "/" + pcscfPortS + "] <-> "
-                        + localIpv6 + "[" + uePortC + "/" + uePortS + "]");
+                        + LogPrivacy.mask(pcscfIpv6) + "[" + pcscfPortC + "/" + pcscfPortS + "] <-> "
+                        + LogPrivacy.mask(localIpv6) + "[" + uePortC + "/" + uePortS + "]");
             } catch (Exception e) {
-                Log.w(TAG, "xfrm policy trigger failed", e);
+                Log.w(TAG, "xfrm policy trigger failed");
             }
         }
     }
@@ -95,7 +96,7 @@ public final class EspRoutingFix {
                 Log.i(TAG, "xfrm flush trigger set: slot=" + slotId + " ports "
                         + uePortC + "/" + uePortS);
             } catch (Exception e) {
-                Log.w(TAG, "xfrm flush trigger failed", e);
+                Log.w(TAG, "xfrm flush trigger failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             }
         }
     }
