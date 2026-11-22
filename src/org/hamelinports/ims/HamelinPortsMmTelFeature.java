@@ -4,7 +4,6 @@ import android.content.Context;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemProperties;
 import android.telephony.PreciseCallState;
 import android.telephony.TelephonyManager;
 import android.telephony.ims.ImsCallProfile;
@@ -16,10 +15,10 @@ import android.telephony.ims.stub.ImsSmsImplBase;
 import android.util.Log;
 
 import org.hamelinports.ims.reg.OutgoingGate;
+import org.hamelinports.ims.call.CallCoordinator;
 import org.hamelinports.ims.sip.IncomingCallListener;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -37,6 +36,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
         mContext = context;
         mSlotId = slotId;
         mRegController = regController;
+        mCalls = new CallCoordinator(context.getMainExecutor());
         mSmsImpl = new HamelinPortsSmsImpl(regController);
         /* SrvccMonitor is observer-only now (Phase I.3): the framework
          * drives the authoritative SRVCC handling through the four
@@ -76,8 +76,15 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
     @Override
     public void onFeatureRemoved() {
         Log.i(TAG, "onFeatureRemoved slotId=" + mSlotId);
-        mSrvcc.stop();
-        mRegController.setImsEnabled(false, "FEATURE_REMOVED");
+        mMainHandler.post(() -> {
+            cancelPendingFreeze();
+            for (CallCoordinator.Session endpoint : mCalls.snapshot()) {
+                ((ImsCallSessionImplBase) endpoint).close();
+                mCalls.remove(endpoint);
+            }
+            mSrvcc.stop();
+            mRegController.setImsEnabled(false, "FEATURE_REMOVED");
+        });
     }
 
     @Override
@@ -111,25 +118,26 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
         return new ImsCallProfile(callSessionType, callType);
     }
 
-    private volatile HamelinPortsCallSession mActiveCall;
-    /** MT counterpart to {@link #mActiveCall}. Single-call-at-a-time
-     *  is enforced across MO/MT: if an MT arrives while MO is live,
-     *  we reject it 486. */
-    private volatile HamelinPortsIncomingCallSession mActiveIncoming;
+    private final CallCoordinator mCalls;
+
+    private HamelinPortsIncomingCallSession findIncoming(String callId) {
+        for (CallCoordinator.Session session : mCalls.snapshot()) {
+            if (session instanceof HamelinPortsIncomingCallSession) {
+                HamelinPortsIncomingCallSession incoming = (HamelinPortsIncomingCallSession) session;
+                if (callId.equals(incoming.getNativeCallId())) return incoming;
+            }
+        }
+        return null;
+    }
 
     @Override
     public void onIncomingInvite(String callId, String fromUri,
                                  String remoteIp, int remotePort, int rtcpPort,
                                  int payloadType, int clockRate,
-                                 String codecName, String fmtp) {
-        Log.i(TAG, "MT onIncomingInvite callId=" + callId + " from=" + fromUri
-                + " rtp=" + remoteIp + ":" + remotePort + " pt=" + payloadType
-                + " codec=" + codecName + "/" + clockRate);
-        /* Single-call guard. An MT while MO or a prior MT is live is
-         * rare (dialer normally doesn't second-ring) but happens on
-         * a second caller during active call; reject 486. */
-        if (mActiveCall != null || mActiveIncoming != null) {
-            Log.w(TAG, "MT reject: another session active — 486 Busy Here");
+                                 String codecName, String fmtp, byte[] originalOffer) {
+        Log.i(TAG, "MT offer received");
+        if (mCalls.snapshot().size() >= 2) {
+            Log.w(TAG, "MT reject: session capacity reached");
             mRegController.stack().rejectIncomingCall(callId, 486);
             return;
         }
@@ -168,18 +176,23 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
                 TelephonyManager.NETWORK_TYPE_LTE);
         HamelinPortsIncomingCallSession s = new HamelinPortsIncomingCallSession(
                 mRegController, profile, callId, fromUri, remote,
-                this::onIncomingSessionGone);
-        mActiveIncoming = s;
+                this::onIncomingSessionGone, originalOffer);
+        if (!mCalls.add(s)) {
+            mRegController.stack().rejectIncomingCall(callId, 486);
+            return;
+        }
+        s.attachCoordinator(mCalls);
+        s.setLocalHoldAllowed(CarrierConfigInjector.isHoldAllowed(mContext, mSlotId));
         /* notifyIncomingCall is the AOSP hook that tells the
          * framework "there's a call — present it to the user". The
          * dialer starts ringing; when user taps answer, framework
          * calls s.accept(...). */
         try {
-            notifyIncomingCall(s, callId, new Bundle());
-            Log.i(TAG, "MT notifyIncomingCall fired callId=" + callId);
+            notifyIncomingCall(s, s.getCallId(), new Bundle());
+            Log.i(TAG, "MT notifyIncomingCall fired");
         } catch (Throwable t) {
             Log.e(TAG, "notifyIncomingCall failed", t);
-            mActiveIncoming = null;
+            mCalls.remove(s);
             mRegController.stack().rejectIncomingCall(callId, 500);
         }
     }
@@ -200,9 +213,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
     }
 
     void onIncomingSessionGone(HamelinPortsIncomingCallSession s) {
-        if (mActiveIncoming == s) {
-            mActiveIncoming = null;
-        }
+        mCalls.remove(s);
     }
 
     /** Fired by the native stack when a server-side dialog terminates
@@ -214,7 +225,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
     /** Fired by the native stack when the incoming SDP offer included
      *  an accepted m=video block. Delivered AFTER
      *  {@link #onIncomingInvite}; the session is already created and
-     *  tracked in {@code mActiveIncoming}. We annotate it with the
+     *  retained in the call coordinator. We annotate it with the
      *  remote video params so a later {@link ImsCallSessionImplBase#accept}
      *  can build a matching SDP answer and open a video imsmedia
      *  session alongside audio. */
@@ -223,12 +234,9 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
                                       int remotePort, int rtcpPort,
                                       int payloadType, int clockRate,
                                       String codecName, String fmtp) {
-        Log.i(TAG, "MT onIncomingInviteVideo callId=" + callId
-                + " rtp=" + remoteIp + ":" + remotePort
-                + " pt=" + payloadType + " " + codecName + "/" + clockRate);
-        HamelinPortsIncomingCallSession s = mActiveIncoming;
-        if (s == null || !callId.equals(s.getCallId())) {
-            Log.w(TAG, "MT video annex for unknown/stale callId — ignoring");
+        HamelinPortsIncomingCallSession s = findIncoming(callId);
+        if (s == null) {
+            Log.w(TAG, "MT video annex for stale session");
             return;
         }
         s.setRemoteVideo(new HamelinPortsIncomingCallSession.RemoteAudio(
@@ -238,11 +246,9 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
 
     @Override
     public void onIncomingCancelled(String callId, int reason) {
-        Log.i(TAG, "MT onIncomingCancelled callId=" + callId
-                + " reason=" + reason);
-        HamelinPortsIncomingCallSession s = mActiveIncoming;
-        if (s == null || !callId.equals(s.getCallId())) {
-            Log.w(TAG, "MT cancel for unknown/stale callId — ignoring");
+        HamelinPortsIncomingCallSession s = findIncoming(callId);
+        if (s == null) {
+            Log.w(TAG, "MT cancel for stale session");
             return;
         }
         s.handleRemoteCancel(reason);
@@ -251,27 +257,14 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
     @Override
     public ImsCallSessionImplBase createCallSession(ImsCallProfile profile) {
         Log.i(TAG, "createCallSession");
-        /* Force-terminate any prior session that hasn't been cleaned up
-         * so its reSIProcate InviteSession, RTP socket, and audio mode
-         * don't leak into the new call. Native HamelinPortsInviteHandler
-         * tracks only a single mActive handle; without this guard, two
-         * rapid createCallSession calls produce two reSIProcate
-         * ClientInviteSessions and delayed 200-OK / BYE events for the
-         * older session arrive at the handler after mActive has been
-         * clobbered — observed as spurious "onConnected but RTP socket
-         * is closed" log lines and BYE retransmission storms from the
-         * network. Proper multi-call support needs a handle map keyed
-         * by Call-ID on the native side; until then, one call at a
-         * time. */
-        HamelinPortsCallSession prior = mActiveCall;
-        if (prior != null) {
-            Log.w(TAG, "createCallSession: tearing down prior session");
-            try { prior.terminate(0); } catch (Exception ignored) {}
-            mActiveCall = null;
-        }
         HamelinPortsCallSession s = new HamelinPortsCallSession(mRegController, profile,
                 this::onCallSessionGone);
-        mActiveCall = s;
+        if (!mCalls.add(s)) {
+            s.rejectForCapacity();
+            return s;
+        }
+        s.attachCoordinator(mCalls);
+        s.setLocalHoldAllowed(CarrierConfigInjector.isHoldAllowed(mContext, mSlotId));
         return s;
     }
 
@@ -280,9 +273,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
      *  reference promptly instead of waiting for the next
      *  {@link #createCallSession} to do garbage-collection. */
     void onCallSessionGone(HamelinPortsCallSession s) {
-        if (mActiveCall == s) {
-            mActiveCall = null;
-        }
+        mCalls.remove(s);
     }
 
     /** Called by {@link ImsRegistrationController} when the IMS
@@ -296,16 +287,15 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
      *  render ("Lost service") so the call UI closes cleanly and
      *  the standard disconnect tone plays. */
     void onImsPdnLost() {
-        HamelinPortsCallSession mo = mActiveCall;
-        HamelinPortsIncomingCallSession mt = mActiveIncoming;
-        if (mo == null && mt == null) {
-            Log.i(TAG, "onImsPdnLost: no active call");
-            return;
+        mCalls.freeze(true);
+        for (CallCoordinator.Session session : mCalls.snapshot()) {
+            if (session instanceof HamelinPortsCallSession) {
+                ((HamelinPortsCallSession) session).handleImsPdnLost();
+            } else {
+                ((HamelinPortsIncomingCallSession) session).handleImsPdnLost();
+            }
         }
-        Log.w(TAG, "onImsPdnLost: terminating active call(s)"
-                + " mo=" + (mo != null) + " mt=" + (mt != null));
-        if (mo != null) mo.handleImsPdnLost();
-        if (mt != null) mt.handleImsPdnLost();
+        mCalls.freeze(false);
     }
 
     /** True iff a call needs the current SIP stack: an MT session, an MO
@@ -314,11 +304,14 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
      *  (iface swap, policy-driven fresh registration). A normal MO session
      *  still waiting to send is excluded: it waits for that registration. */
     boolean hasCallOnStack() {
-        HamelinPortsCallSession mo = mActiveCall;
-        return OutgoingGate.callHoldsStack(mo != null,
-                mo != null && mo.hasSentInvite(),
-                mo != null && mo.isEmergency(),
-                mActiveIncoming != null);
+        for (CallCoordinator.Session session : mCalls.snapshot()) {
+            if (session instanceof HamelinPortsIncomingCallSession) return true;
+            HamelinPortsCallSession mo = (HamelinPortsCallSession) session;
+            if (OutgoingGate.callHoldsStack(true, mo.hasSentInvite(), mo.isEmergency(), false)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Called by ImsRegistrationController after successful 200 OK. */
@@ -361,9 +354,8 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
      *          CallSession.mSrvccStarted=true so any terminate()
      *          while HO is in-flight is suppressed.
      *   up:    no Telecom callback — call is still active on IMS.
-     *          Schedule a 15 s defensive watchdog; if no terminal
-     *          transition arrives by then, treat as FAILED locally
-     *          so the call isn't permanently frozen.
+     *          A 15 s watchdog recovers a missing framework result by
+     *          thawing local IMS state; the exported call list is unchanged.
      *
      * COMPLETED:
      *   media: tear down RTP/RTCP + ImsMedia session.
@@ -393,16 +385,43 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
     private static final long SRVCC_STARTED_WATCHDOG_MS = 15_000L;
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private FreezeRequest mPendingFreeze;
+
+    private final class FreezeRequest {
+        final Consumer<List<SrvccCall>> consumer;
+        final java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean();
+        int remaining;
+        final Runnable deadline = () -> {
+            if (mPendingFreeze != this) return;
+            complete(srvccSnapshot());
+        };
+        FreezeRequest(Consumer<List<SrvccCall>> consumer, int remaining) {
+            this.consumer = consumer;
+            this.remaining = remaining;
+        }
+        void complete(List<SrvccCall> calls) {
+            if (!delivered.compareAndSet(false, true)) return;
+            mMainHandler.removeCallbacks(deadline);
+            if (mPendingFreeze == this) mPendingFreeze = null;
+            try { consumer.accept(calls); }
+            catch (RuntimeException e) { Log.w(SRVCC_TAG, "SRVCC consumer failed"); }
+        }
+    }
+
+    private void cancelPendingFreeze() {
+        if (mPendingFreeze != null) mPendingFreeze.complete(srvccSnapshot());
+    }
     private volatile long mSrvccStartedNs = 0;
     private final Runnable mSrvccWatchdog = () -> {
         Log.w(SRVCC_TAG, "SRVCC_STARTED_TIMEOUT " + srvccDiagLine("TIMEOUT"));
-        /* Treat as FAILED locally so the per-session flag clears and
-         * a subsequent framework terminate() can send BYE normally.
-         * If the modem eventually reports COMPLETED after this, the
-         * COMPLETED handler still runs (idempotent cleanup) — we just
-         * may double-log. */
-        notifySrvccFailed();
+        // Recover local IMS state without changing the exported modem call list.
+        thawSrvccLocally();
     };
+
+    private void thawSrvccLocally() {
+        mCalls.freeze(false);
+        mSrvccStartedNs = 0;
+    }
 
     /** Build a single key=value log line with the diagnostic fields
      *  an SRVCC post-mortem needs. Tagged at the caller's level; this
@@ -416,117 +435,93 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
         long deltaMs = (startedNs > 0)
                 ? (System.nanoTime() - startedNs) / 1_000_000L : -1;
         sb.append(" ms_since_started=").append(deltaMs);
-        HamelinPortsCallSession s = mActiveCall;
-        if (s != null) {
-            sb.append(' ').append(s.srvccDiagSnapshot());
-        } else {
-            sb.append(" active_call=none");
-        }
-        /* Registration / IPsec context from the property namespace set
-         * by ims_xfrm. Useful to correlate SRVCC events against
-         * P-CSCF IPsec lifetime. */
-        String slotPrefix = "lineage.ims.xfrm." + mSlotId + ".";
-        sb.append(" pcscf=").append(SystemProperties.get(slotPrefix + "pcscf", ""));
-        sb.append(" portC=").append(SystemProperties.get(slotPrefix + "ue_portc", ""));
-        sb.append(" portS=").append(SystemProperties.get(slotPrefix + "ue_ports", ""));
-        /* Radio context. Wrapped because TelephonyManager can throw on
-         * stale sub-ids during teardown. */
-        try {
-            TelephonyManager tm = mContext.getSystemService(TelephonyManager.class);
-            if (tm != null) {
-                sb.append(" mcc_mnc=").append(tm.getNetworkOperator());
-                sb.append(" rat=").append(tm.getDataNetworkType());
-            }
-        } catch (Throwable ignored) { }
+        sb.append(" calls=").append(mCalls.snapshot().size());
         return sb.toString();
     }
 
-    /**
-     * SRVCC entry-point from the telephony framework (not from our own
-     * SrvccMonitor). Fires when the modem sends
-     * {@code RIL_UNSOL_SRVCC_STATE_NOTIFY(STARTED)}; framework forwards
-     * to us with a callback {@code consumer} that we MUST invoke
-     * synchronously — the returned list is what the framework hands to
-     * RIL via {@code IRadioIms#notifySrvccCall}, which the modem puts
-     * into the NAS SRVCC Handover Request towards the MSC. Without
-     * this list the modem has nothing to tell the MSC about which
-     * IMS calls to transfer; the CS leg would be set up with no call
-     * reference and the handover would fail at Sv. 3GPP TS 23.216 §7.2.
-     * AOSP doc: "Service needs to call the provided callback
-     * Consumer&lt;List&lt;SrvccCall&gt;&gt; with active call list for SRVCC."
-     */
+    /** Export after DUM's freeze fence and preceding state callbacks reach the main executor. */
     @Override
     public void notifySrvccStarted(Consumer<List<SrvccCall>> consumer) {
-        mSrvccStartedNs = System.nanoTime();
-        HamelinPortsCallSession s = mActiveCall;
-        if (s != null) s.setSrvccStarted(true);
+        mMainHandler.post(() -> beginSrvccFreeze(consumer));
+    }
 
-        /* Build the SrvccCall list from the active session set. Today
-         * we only track one call at a time (mActiveCall), so the list
-         * is 0 or 1 element; multi-call SRVCC (mid-call + held) will
-         * require extending this once we support held calls. */
-        List<SrvccCall> list;
-        if (s != null) {
-            String callId = s.getSrvccCallId();
-            int preciseState = s.getCallStartNs() > 0
-                    ? PreciseCallState.PRECISE_CALL_STATE_ACTIVE
-                    : PreciseCallState.PRECISE_CALL_STATE_DIALING;
+    private void beginSrvccFreeze(Consumer<List<SrvccCall>> consumer) {
+        cancelPendingFreeze();
+        mSrvccStartedNs = System.nanoTime();
+        mCalls.freeze(true);
+        List<CallCoordinator.Session> sessions = mCalls.snapshot();
+        FreezeRequest request = new FreezeRequest(consumer, sessions.size());
+        mPendingFreeze = request;
+        mMainHandler.postDelayed(request.deadline, 1000);
+        mMainHandler.removeCallbacks(mSrvccWatchdog);
+        mMainHandler.postDelayed(mSrvccWatchdog, SRVCC_STARTED_WATCHDOG_MS);
+        if (sessions.isEmpty()) {
+            request.complete(new ArrayList<>());
+            return;
+        }
+        for (CallCoordinator.Session session : sessions) {
+            java.util.concurrent.atomic.AtomicBoolean acknowledged = new java.util.concurrent.atomic.AtomicBoolean();
+            session.awaitSrvccFreeze(() -> mMainHandler.post(() -> {
+                if (mPendingFreeze != request || !acknowledged.compareAndSet(false, true)) return;
+                if (--request.remaining == 0) request.complete(srvccSnapshot());
+            }));
+        }
+    }
+
+    private List<SrvccCall> srvccSnapshot() {
+        List<SrvccCall> list = new ArrayList<>(2);
+        for (CallCoordinator.Session endpoint : mCalls.snapshot()) {
+            ImsCallSessionImplBase session = (ImsCallSessionImplBase) endpoint;
+            String callId = session instanceof HamelinPortsCallSession
+                    ? ((HamelinPortsCallSession) session).getSrvccCallId() : session.getCallId();
+            int preciseState;
+            if (endpoint.isHeld()) {
+                preciseState = PreciseCallState.PRECISE_CALL_STATE_HOLDING;
+            } else if (endpoint.isEstablished()) {
+                preciseState = PreciseCallState.PRECISE_CALL_STATE_ACTIVE;
+            } else if (session instanceof HamelinPortsIncomingCallSession) {
+                preciseState = PreciseCallState.PRECISE_CALL_STATE_INCOMING;
+            } else {
+                preciseState = PreciseCallState.PRECISE_CALL_STATE_DIALING;
+            }
             try {
-                list = new ArrayList<>(1);
-                list.add(new SrvccCall(callId, preciseState, s.getCallProfile()));
+                list.add(new SrvccCall(callId, preciseState, session.getCallProfile()));
             } catch (Throwable t) {
                 Log.w(SRVCC_TAG, "SrvccCall build failed", t);
-                list = Collections.emptyList();
             }
-        } else {
-            list = Collections.emptyList();
         }
 
         Log.i(SRVCC_TAG, "SRVCC_HO_STARTED "
                 + "srvcc_list_size=" + list.size() + " "
                 + srvccDiagLine("STARTED"));
 
-        /* Must fire synchronously even on empty list — not calling
-         * consumer.accept hangs the framework which in turn hangs the
-         * modem's handover decision (Agent A note). */
-        try {
-            consumer.accept(list);
-        } catch (Throwable t) {
-            Log.e(SRVCC_TAG, "consumer.accept failed", t);
-        }
-
-        /* Re-arm watchdog. removeCallbacks is a no-op on no-match, so
-         * back-to-back STARTED events (retry after an internal failure
-         * that didn't reach FAILED) simply restart the 15 s window. */
-        mMainHandler.removeCallbacks(mSrvccWatchdog);
-        mMainHandler.postDelayed(mSrvccWatchdog, SRVCC_STARTED_WATCHDOG_MS);
+        return list;
     }
 
     @Override
     public void notifySrvccCompleted() {
+        mMainHandler.post(this::srvccCompleted);
+    }
+
+    private void srvccCompleted() {
+        cancelPendingFreeze();
         mMainHandler.removeCallbacks(mSrvccWatchdog);
         Log.i(SRVCC_TAG, "SRVCC_HO_SUCCESS " + srvccDiagLine("COMPLETED"));
-        HamelinPortsCallSession s = mActiveCall;
-        if (s != null) {
-            /* Clear the guard BEFORE tearing the session down so our
-             * own cleanup path (which may invoke terminate()) doesn't
-             * short-circuit on the SRVCC check. Silent terminate does
-             * the work without BYE either way. */
-            s.setSrvccStarted(false);
-            s.srvccSilentTerminate();
-            /* mActiveCall clears via the Consumer<HamelinPortsCallSession>
-             * hook in createCallSession — srvccSilentTerminate
-             * triggers cleanup → fireGoneOnce → onCallSessionGone. */
-        }
+        mCalls.handoverCompleted();
+        mCalls.freeze(false);
         mSrvccStartedNs = 0;
     }
 
     @Override
     public void notifySrvccFailed() {
+        mMainHandler.post(this::srvccFailed);
+    }
+
+    private void srvccFailed() {
+        cancelPendingFreeze();
         mMainHandler.removeCallbacks(mSrvccWatchdog);
         Log.w(SRVCC_TAG, "SRVCC_HO_FAILED " + srvccDiagLine("FAILED"));
-        HamelinPortsCallSession s = mActiveCall;
-        if (s != null) s.setSrvccStarted(false);
+        mCalls.freeze(false);
         /* TODO Phase I.3.x: emit SIP UPDATE with
          *   Reason: SIP;cause=487;text="failure to transition to CS domain"
          * per TS 24.237 §12.2.4.2 to re-synchronise the IMS-AS. Needs
@@ -537,10 +532,14 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
 
     @Override
     public void notifySrvccCanceled() {
+        mMainHandler.post(this::srvccCanceled);
+    }
+
+    private void srvccCanceled() {
+        cancelPendingFreeze();
         mMainHandler.removeCallbacks(mSrvccWatchdog);
         Log.i(SRVCC_TAG, "SRVCC_HO_CANCELED " + srvccDiagLine("CANCELED"));
-        HamelinPortsCallSession s = mActiveCall;
-        if (s != null) s.setSrvccStarted(false);
+        mCalls.freeze(false);
         /* TODO Phase I.3.x: same as FAILED but with reason text
          * "handover cancelled". Deferred alongside the FAILED case. */
         mSrvccStartedNs = 0;

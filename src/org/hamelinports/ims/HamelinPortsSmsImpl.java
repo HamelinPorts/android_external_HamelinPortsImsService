@@ -93,7 +93,7 @@ public class HamelinPortsSmsImpl extends ImsSmsImplBase implements SmsSessionLis
         String domain = mRegController.getPublicDomain();
         if (domain == null || domain.isEmpty()) {
             domain = FALLBACK_SMSC_DOMAIN;
-            Log.w(TAG, "SMSC URI domain empty — using fallback " + domain);
+            Log.w(TAG, "SMSC URI domain empty — using fallback " + LogPrivacy.mask(domain));
         }
         return "sip:" + smscNumber + "@" + domain;
     }
@@ -224,7 +224,7 @@ public class HamelinPortsSmsImpl extends ImsSmsImplBase implements SmsSessionLis
             return;
         }
         byte[] rpAck = buildRpAckMsToN(rpMr);
-        Log.i(TAG, "RP-ACK → " + pai + " RP-MR=" + rpMr);
+        Log.i(TAG, "RP-ACK destination=" + LogPrivacy.mask(pai) + " RP-MR=" + rpMr);
         boolean queued = mRegController.stack().sendSms(pai, CONTENT_TYPE, rpAck);
         if (!queued) Log.w(TAG, "RP-ACK send failed to queue");
     }
@@ -272,14 +272,14 @@ public class HamelinPortsSmsImpl extends ImsSmsImplBase implements SmsSessionLis
          * onward routing — NOT that the SMSC has stored it. Wait for
          * the SMSC's RP-ACK / RP-ERROR (arrives as a server-initiated
          * SIP MESSAGE) before signalling framework. */
-        Log.i(TAG, "MO MESSAGE SIP " + statusCode + " " + reason
+        Log.i(TAG, "MO MESSAGE SIP " + statusCode + " " + LogPrivacy.mask(reason)
                 + "; waiting for RP-ACK/RP-ERROR");
     }
 
     @Override
     public void onSendFailure(int rpMr, int statusCode, String reason) {
         /* SIP 4xx/5xx — P-CSCF rejected the MESSAGE. Final outcome. */
-        Log.w(TAG, "MO SMS failed at SIP layer: " + statusCode + " " + reason);
+        Log.w(TAG, "MO SMS failed at SIP layer: " + statusCode + " " + LogPrivacy.mask(reason));
         PendingMoSms.Outcome o = mPending.onSipFailure(rpMr, statusCode);
         if (o.ignored != null) return;
         cancelPendingTimeout(rpMr);
@@ -379,7 +379,7 @@ public class HamelinPortsSmsImpl extends ImsSmsImplBase implements SmsSessionLis
                         CarrierConfigManager.ImsSms.KEY_SMS_RP_CAUSE_VALUES_TO_RETRY_OVER_IMS_INT_ARRAY,
                         CarrierConfigManager.ImsSms.KEY_SMS_CSFB_RETRY_ON_FAILURE_BOOL);
             } catch (RuntimeException e) {
-                Log.w(TAG, "carrier config unreadable subId=" + subId + ": " + e);
+                Log.w(TAG, "carrier config unreadable subId=" + subId + ": " + LogPrivacy.mask(String.valueOf(e)));
             }
         }
         if (config == null) {

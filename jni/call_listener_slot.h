@@ -28,6 +28,13 @@ struct ListenerMethodIds {
     jmethodID callAnswer = nullptr;
     jmethodID callAnswerVideo = nullptr;
     jmethodID callRemoteReinvite = nullptr;
+    jmethodID callModificationResult = nullptr;
+    jmethodID callModificationRecovery = nullptr;
+    jmethodID callRemoteOffer = nullptr;
+    jmethodID callRemoteCommitted = nullptr;
+    jmethodID callNegotiatedDirection = nullptr;
+    jmethodID callNegotiatedVideoDirection = nullptr;
+    jmethodID callSessionFrozen = nullptr;
     /* org.hamelinports.ims.sip.IncomingCallListener */
     jmethodID incomingInvite = nullptr;
     jmethodID incomingInviteVideo = nullptr;

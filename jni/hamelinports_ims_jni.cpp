@@ -37,22 +37,26 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "call_listener_slot.h"
 #include "sip_log_redact.h"
+#include "sip_private_logger.h"
 #include "sip_socket_discard.h"
 #include "sip_socket_guard.h"
 
 #include "rutil/Data.hxx"
 #include "rutil/Log.hxx"
-#include "rutil/AndroidLogger.hxx"
 #include "rutil/TransportType.hxx"
 #include "rutil/Coders.hxx"
 #include "resip/stack/SipStack.hxx"
@@ -190,15 +194,6 @@ constexpr std::array<resip::AfterSocketCreationFuncPtr, kMaxSipSlots> kSipSocket
         &applySipSocketOptions<0>,
         &applySipSocketOptions<1>,
 };
-
-/* "sip:user@domain" -> "sip:***@domain": the user part of the IMPU is the IMSI. */
-std::string maskUserPart(const std::string& uri) {
-    const size_t at = uri.find('@');
-    const size_t colon = uri.find(':');
-    if (at == std::string::npos) return "***";
-    const size_t userStart = (colon != std::string::npos && colon < at) ? colon + 1 : 0;
-    return uri.substr(0, userStart) + "***" + uri.substr(at);
-}
 
 class Bridge;  /* forward decl — handlers/auth manager hold a Bridge* */
 
@@ -351,6 +346,18 @@ public:
                          const resip::Tuple& /*dst*/,
                          const resip::Data&  /*sigcompId*/) override {
         const bool isRequest = msg.isRequest();
+        if (!isRequest) {
+            try {
+                const resip::SipMessage& diagnostic = msg;
+                const int status = diagnostic.header(resip::h_StatusLine).statusCode();
+                if (diagnostic.header(resip::h_CSeq).method() == resip::INVITE &&
+                        ((status >= 180 && status < 190) || status == 200)) {
+                    LOGI("F0 TX response=%d hasToTag=%d cseq=%u", status,
+                         diagnostic.header(resip::h_To).exists(resip::p_tag),
+                         diagnostic.header(resip::h_CSeq).sequence());
+                }
+            } catch (...) { LOGI("F0 TX diagnosticUnavailable=1"); }
+        }
         /* Proxy-Require, Require and Supported are REQUEST-ONLY
          * negotiation headers (RFC 3261 §20.29/20.32/20.37). Mavenir
          * SMSC's OMA-CPM stack treats their presence on a response as
@@ -606,7 +613,7 @@ public:
         const auto& www = response.header(resip::h_WWWAuthenticates).front();
         const bool hasAlg = www.exists(resip::p_algorithm);
         const std::string algStr = hasAlg ? www.param(resip::p_algorithm).c_str() : "";
-        LOGI("AKA handle: hasAlg=%d alg=%s", hasAlg, algStr.c_str());
+        LOGI("AKA handle: hasAlg=%d alg=%s", hasAlg, hamelinports::maskedLogValue(algStr).c_str());
         if (!hasAlg || www.param(resip::p_algorithm) != "AKAv1-MD5") {
             LOGI("AKA handle: alg not AKAv1-MD5, deferring to base");
             return resip::ClientAuthManager::handle(userProfile, origRequest, response);
@@ -624,7 +631,7 @@ public:
         try {
             return doAkaAuth(userProfile, origRequest, response, www);
         } catch (const std::exception& e) {
-            LOGE("AKA auth threw: %s", e.what());
+            LOGE("AKA auth threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("AKA auth threw unknown");
@@ -671,7 +678,7 @@ private:
             return false;
         }
         LOGI("Security-Server: alg=%s spi-c=%ld spi-s=%ld port-c=%d port-s=%d",
-             alg.c_str(), serverSpiC, serverSpiS, serverPortC, serverPortS);
+             hamelinports::maskedLogValue(alg).c_str(), serverSpiC, serverSpiS, serverPortC, serverPortS);
 
         /* JNI upcall: Java runs USIM AKA AND installs the kernel xfrm
          * policies for the four SAs (TS 33.203 §7.4) before returning. */
@@ -710,7 +717,7 @@ private:
         env->DeleteLocalRef(jAlg);
 
         if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
+            LOGE("JNI callback failed");
             env->ExceptionClear();
             if (attached) gJvm->DetachCurrentThread();
             LOGE("AKA: provider threw");
@@ -814,10 +821,10 @@ private:
                 dst.mTransportKey = mPortCTransportKey;
                 origRequest.setDestination(dst);
                 LOGI("AKA: REGISTER 2 destination pinned to portC transport key=%u "
-                     "dst=[%s]:%d", mPortCTransportKey, mPcscfHost.c_str(), serverPortS);
+                     "dst=[%s]:%d", mPortCTransportKey, hamelinports::maskedLogValue(mPcscfHost).c_str(), serverPortS);
             }
             LOGI("AKA: REGISTER round 2 retargeted to %s (outbound-proxy updated)",
-                 pcscfUri.c_str());
+                 hamelinports::maskedLogValue(pcscfUri).c_str());
         } else {
             LOGI("AKA: re-auth on %s — no route change",
                  resip::getMethodName(origRequest.method()).c_str());
@@ -866,7 +873,7 @@ std::string diagHeaders(const resip::SipMessage& m) {
             }
         }
     } catch (const std::exception& e) {
-        out += std::string(" (headers unreadable: ") + e.what() + ")";
+        out += std::string(" (headers unreadable: ") + hamelinports::maskedLogValue(e.what()) + ")";
     }
     return out.empty() ? " no Warning/Reason/P-Debug-Info" : out;
 }
@@ -902,7 +909,7 @@ std::string maskedContacts(const resip::SipMessage& m) {
         }
         return out;
     } catch (const std::exception& e) {
-        return std::string("unreadable (") + e.what() + ")";
+        return std::string("unreadable (") + hamelinports::maskedLogValue(e.what()) + ")";
     }
 }
 
@@ -930,7 +937,7 @@ public:
                    const resip::SipMessage& response) override {
         const int code = response.header(resip::h_StatusLine).statusCode();
         LOGI("REGISTER onSuccess: %d %s", code,
-             response.header(resip::h_StatusLine).reason().c_str());
+             hamelinports::maskedLogValue(response.header(resip::h_StatusLine).reason().c_str()).c_str());
 
         /* Capture the handle for the Java-driven refresh: DUM's own
          * refresh timer runs on CLOCK_MONOTONIC and stops in suspend. */
@@ -955,7 +962,7 @@ public:
         } catch (...) {}
         LOGI("REGISTER negotiated Expires: %d s", negotiatedExpires);
         /* Every binding the network holds for us, e.g. one left from another access. */
-        LOGI("REGISTER %d contacts=%s", code, maskedContacts(response).c_str());
+        LOGI("REGISTER %d contacts=%s", code, hamelinports::maskedLogValue(maskedContacts(response)).c_str());
         if (onExpiresReported) onExpiresReported(negotiatedExpires);
 
         /* Extract the first P-Associated-URI. Host part is the
@@ -993,7 +1000,7 @@ public:
          * (Timer F 408, transport failure 503): no packet came back. */
         const bool fromWire = response.isFromWire();
         LOGE("REGISTER onFailure: %d %s retryAfter=%d fromWire=%d",
-             code, reason.c_str(), retryAfterSec, fromWire ? 1 : 0);
+             code, hamelinports::maskedLogValue(reason).c_str(), retryAfterSec, fromWire ? 1 : 0);
         logFailureCause(response);
         upcallDeregistered(code, reason, retryAfterSec, fromWire);
     }
@@ -1025,18 +1032,18 @@ private:
                 for (const auto& w : response.header(resip::h_Warnings)) {
                     std::stringstream ws;
                     w.encode(ws);
-                    LOGW("REGISTER failure Warning: %s", ws.str().c_str());
+                    LOGW("REGISTER failure Warning: %s", hamelinports::maskedLogValue(ws.str()).c_str());
                 }
             }
             if (response.exists(resip::h_Reasons)) {
                 for (const auto& r : response.header(resip::h_Reasons)) {
                     std::stringstream rs;
                     r.encode(rs);
-                    LOGW("REGISTER failure Reason: %s", rs.str().c_str());
+                    LOGW("REGISTER failure Reason: %s", hamelinports::maskedLogValue(rs.str()).c_str());
                 }
             }
         } catch (const std::exception& e) {
-            LOGW("REGISTER failure cause unreadable: %s", e.what());
+            LOGW("REGISTER failure cause unreadable: %s", hamelinports::maskedLogValue(e.what()).c_str());
         }
     }
 
@@ -1053,7 +1060,7 @@ private:
                 env->DeleteLocalRef(jAu);
             }
         }
-        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
     void upcallDeregistered(int code, const std::string& reason,
@@ -1072,7 +1079,7 @@ private:
                 env->DeleteLocalRef(jr);
             }
         }
-        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
 };
@@ -1131,13 +1138,28 @@ std::shared_ptr<ListenerSlot> snapshotCallListener(Bridge* bridge) {
     return snapshot->isSet() ? snapshot : nullptr;
 }
 
+std::shared_ptr<ListenerSlot> retainCallListener(JNIEnv* env, jobject listener) {
+    if (!listener) return nullptr;
+    auto retained = std::shared_ptr<ListenerSlot>(new ListenerSlot, [](ListenerSlot* slot) {
+        bool attached = false;
+        JNIEnv* env = attachJni(&attached);
+        if (env) slot->set(env, nullptr);
+        delete slot;
+        if (attached) gJvm->DetachCurrentThread();
+    });
+    retained->set(env, listener);
+    return retained->isSet() ? retained : nullptr;
+}
+
 class OutgoingCallDialogSet : public resip::AppDialogSet {
 public:
     OutgoingCallDialogSet(resip::DialogUsageManager& dum,
-                          std::shared_ptr<ListenerSlot> listener)
-        : resip::AppDialogSet(dum), listener(std::move(listener)) {}
+                          std::shared_ptr<ListenerSlot> listener, int64_t token = 0)
+        : resip::AppDialogSet(dum), listener(std::move(listener)), token(token) {}
     const std::shared_ptr<ListenerSlot> listener;
+    const int64_t token;
     bool locallyEnded = false;
+    bool terminalReported = false;
     bool connected = false;
     resip::ClientInviteSessionHandle winner;
 };
@@ -1169,10 +1191,686 @@ public:
      *  upcalls reach the right slot's call/incoming-call listeners. */
     Bridge* mBridge = nullptr;
 
+    struct CallState {
+        std::shared_ptr<ListenerSlot> listener;
+        resip::AppDialogSetHandle set;
+        resip::InviteSessionHandle session;
+        int64_t operation = 0;
+        int64_t remoteOperation = 0;
+        int64_t lastSuccessfulOperation = 0;
+        int64_t freezeGeneration = 0;
+        int localDirection = 3;
+        int offeredDirection = 3;
+        int remoteDirection = 3;
+        int committedDirection = 3;
+        int pendingRemoteDirection = 3;
+        bool ended = false;
+        bool cancelled = false;
+        bool recovering = false;
+        bool remoteAwaitingAck = false;
+        bool remoteAnswered = false;
+        bool ackTimedOut = false;
+        bool hasRemoteAudioEndpoint = false;
+        bool frozen = false;
+        bool recoveryDeferred = false;
+        bool remoteCommitDeferred = false;
+        bool answerDeferred = false;
+        bool answerDeferredRemote = false;
+        bool answerDeferredRefresh = false;
+        bool connectedDeferred = false;
+        bool connectedReported = false;
+        bool connectedNeedsDirection = false;
+        int connectedStatus = 200;
+        uint64_t originVersion = 0;
+        std::string previousSdp;
+    };
+
+    bool bindIncoming(int64_t token, const std::string& callId,
+                      const std::shared_ptr<ListenerSlot>& listener) {
+        forgetEnded();
+        auto h = takeServer(callId);
+        if (!h.isValid() || token <= 0 || mCalls.count(token)) return false;
+        CallState state;
+        state.listener = listener;
+        state.session = h->getSessionHandle();
+        state.set = h->getAppDialogSet();
+        try {
+            const auto* remote = dynamic_cast<const resip::SdpContents*>(&h->getProposedRemoteOfferAnswer());
+            if (remote) {
+                state.remoteDirection = audioDirection(*remote);
+                state.hasRemoteAudioEndpoint = !zeroAudioAddress(*remote);
+            }
+        } catch (...) {}
+        state.committedDirection = intersectDirection(3, state.remoteDirection);
+        auto inserted = mCalls.emplace(token, std::move(state));
+        withListener(*listener, [&](JNIEnv* env, jobject receiver) {
+            env->CallVoidMethod(receiver, gIds.callNegotiatedDirection,
+                    (jint)inserted.first->second.committedDirection);
+        });
+        return true;
+    }
+
+    CallState* callForToken(int64_t token) {
+        auto it = mCalls.find(token);
+        return it == mCalls.end() || it->second.ended ? nullptr : &it->second;
+    }
+
+    void incomingSetupFailed(const std::string& callId) {
+        auto h = takeServer(callId);
+        auto* state = h.isValid() ? callForSession(h->getSessionHandle()) : nullptr;
+        if (state) callSetupFailed(*state->listener);
+    }
+
+    CallState* callForSession(resip::InviteSessionHandle h) {
+        if (!h.isValid()) return nullptr;
+        auto set = h->getAppDialogSet();
+        if (set.isValid()) {
+            auto* call = dynamic_cast<OutgoingCallDialogSet*>(set.get());
+            if (call) {
+                auto it = mCalls.find(call->token);
+                return it == mCalls.end() ? nullptr : &it->second;
+            }
+        }
+        for (auto& item : mCalls) {
+            auto& state = item.second;
+            if (state.session.isValid() && state.session.getId() == h.getId()) return &state;
+        }
+        return nullptr;
+    }
+
+    void endSession(int64_t token) {
+        auto* state = callForToken(token);
+        if (!state) return;
+        state->ended = true;
+        state->operation = 0;
+        state->remoteOperation = 0;
+        state->answerDeferred = state->remoteCommitDeferred = state->recoveryDeferred = false;
+        state->connectedDeferred = false;
+        if (state->session.isValid()) state->session->cancelOfferRetry();
+        if (state->set.isValid()) {
+            auto* call = dynamic_cast<OutgoingCallDialogSet*>(state->set.get());
+            if (call) {
+                call->locallyEnded = true;
+                call->terminalReported = true;
+                if (call->connected && call->winner.isValid()) call->winner->end();
+                else state->set->end();
+                return;
+            }
+        }
+        if (state->session.isValid()) {
+            state->session->cancelOfferRetry();
+            state->session->end();
+        }
+    }
+
+    void detachSession(int64_t token) {
+        auto* state = callForToken(token);
+        if (!state) return;
+        if (state->session.isValid()) state->session->cancelOfferRetry();
+        state->ended = true;
+        state->operation = 0;
+        state->remoteOperation = 0;
+        state->answerDeferred = state->remoteCommitDeferred = state->recoveryDeferred = false;
+        state->connectedDeferred = false;
+        if (state->set.isValid()) {
+            auto* call = dynamic_cast<OutgoingCallDialogSet*>(state->set.get());
+            if (call) call->terminalReported = true;
+        }
+        if (state->session.isValid()) state->session->abandon();
+        if (state->session.isValid()) mInitialIncomingOffers.erase(state->session.getId());
+        for (auto it = mServerByCallId.begin(); it != mServerByCallId.end();) {
+            if (!it->second.isValid() || (state->session.isValid()
+                    && it->second.getId() == state->session.getId())) {
+                if (mPendingIncomingCallId == it->first) {
+                    mPendingIncomingCallId.clear(); mPendingIncomingFromUri.clear();
+                }
+                it = mServerByCallId.erase(it);
+            } else ++it;
+        }
+    }
+
+    void modificationResult(CallState& state, int64_t operation, int code, int direction) {
+        if (!state.listener || !gIds.callModificationResult) return;
+        withListener(*state.listener, [&](JNIEnv* env, jobject listener) {
+            env->CallVoidMethod(listener, gIds.callModificationResult,
+                    (jlong)operation, (jint)code, (jint)direction);
+        });
+    }
+
+    void modificationRecovery(CallState& state, int64_t operation, int code) {
+        if (!state.listener || !gIds.callModificationRecovery) return;
+        withListener(*state.listener, [&](JNIEnv* env, jobject listener) {
+            env->CallVoidMethod(listener, gIds.callModificationRecovery, (jlong)operation, (jint)code);
+        });
+    }
+
+    void negotiatedDirection(CallState& state) {
+        if (!state.listener) return;
+        withListener(*state.listener, [&](JNIEnv* env, jobject listener) {
+            env->CallVoidMethod(listener, gIds.callNegotiatedDirection, (jint)state.committedDirection);
+        });
+    }
+
+    void notifyConnected(CallState& state, int status, bool needsDirection) {
+        if (state.ended || state.connectedReported || !state.session.isValid()
+                || state.session->isTerminated()) return;
+        state.connectedStatus = status;
+        state.connectedNeedsDirection = needsDirection;
+        if (state.frozen) { state.connectedDeferred = true; return; }
+        state.connectedDeferred = false;
+        state.connectedReported = true;
+        if (needsDirection) { negotiatedDirection(state); negotiatedVideoDirection(state); }
+        upcall(gIds.callConnected, status, "", state.listener.get());
+    }
+
+    void negotiatedVideoDirection(CallState& state) {
+        int direction = 0;
+        if (state.session.isValid()) {
+            const auto* local = dynamic_cast<const resip::SdpContents*>(&state.session->getLocalOfferAnswer());
+            const auto* remote = dynamic_cast<const resip::SdpContents*>(&state.session->getRemoteOfferAnswer());
+            if (local && remote) {
+                const int ours = mediaDirection(*local, "video"), theirs = mediaDirection(*remote, "video");
+                if (ours >= 0 && theirs >= 0) direction = intersectDirection(ours, theirs);
+            }
+        }
+        if (state.listener) withListener(*state.listener, [&](JNIEnv* env, jobject listener) {
+            env->CallVoidMethod(listener, gIds.callNegotiatedVideoDirection, (jint)direction);
+        });
+    }
+
+    void sessionFrozen(const ListenerSlot& listener, int64_t generation) {
+        withListener(listener, [&](JNIEnv* env, jobject receiver) {
+            env->CallVoidMethod(receiver, gIds.callSessionFrozen, (jlong)generation);
+        });
+    }
+
+    bool freezeSession(int64_t token, int64_t generation, bool frozen) {
+        auto* state = callForToken(token);
+        if (!state) return false;
+        if (generation < state->freezeGeneration) return true;
+        state->freezeGeneration = generation;
+        if (state->frozen == frozen) {
+            if (frozen) sessionFrozen(*state->listener, generation);
+            return true;
+        }
+        state->frozen = frozen;
+        if (frozen) {
+            if (state->session.isValid() && state->session->cancelOfferRetry() && state->operation) {
+                if (state->recovering) {
+                    state->recovering = false;
+                    state->recoveryDeferred = true;
+                } else {
+                    const auto operation = state->operation;
+                    state->operation = 0;
+                    modificationResult(*state, operation, 408, state->committedDirection);
+                }
+            }
+            if (state->remoteOperation && !state->remoteAnswered && state->session.isValid()) {
+                state->remoteOperation = 0;
+                state->session->reject(488);
+            }
+        } else {
+            if (state->ackTimedOut) {
+                onAckNotReceived(state->session);
+                return true;
+            }
+            if (state->answerDeferred && state->session.isValid()) {
+                state->answerDeferred = false;
+                const auto* remote = dynamic_cast<const resip::SdpContents*>(&state->session->getRemoteOfferAnswer());
+                if (remote) deliverAnswer(state->session, *remote, state->answerDeferredRemote, state->answerDeferredRefresh);
+            }
+            if (state->remoteCommitDeferred && !state->ended) remoteCommitted(*state);
+            if (state->connectedDeferred && !state->ended)
+                notifyConnected(*state, state->connectedStatus, state->connectedNeedsDirection);
+            if (state->recoveryDeferred && state->operation && !state->ended) recoverModification(*state);
+        }
+        if (frozen) {
+            negotiatedDirection(*state);
+            negotiatedVideoDirection(*state);
+            sessionFrozen(*state->listener, generation);
+        }
+        return true;
+    }
+
+    bool modifySession(int64_t token, int64_t operation, const std::string& offer) {
+        auto* state = callForToken(token);
+        if (!state) return false;
+        if (state->frozen || state->operation || state->remoteOperation || !state->session.isValid()
+                || !state->session->isReadyForOffer()) {
+            modificationResult(*state, operation, 491, state->committedDirection);
+            return true;
+        }
+        try {
+            resip::HeaderFieldValue hfv(offer.data(), offer.size());
+            resip::SdpContents sdp(hfv, resip::Mime("application", "sdp"));
+            state->offeredDirection = audioDirection(sdp);
+            if (state->offeredDirection < 0) throw std::runtime_error("Invalid direction");
+            std::ostringstream previous;
+            state->session->getLocalOfferAnswer().encode(previous);
+            state->previousSdp = previous.str();
+            advanceOrigin(*state, sdp);
+            state->operation = operation;
+            state->lastSuccessfulOperation = 0;
+            state->cancelled = false;
+            state->session->setOfferRetryLimit(1);
+            state->session->provideOffer(sdp);
+        } catch (...) {
+            state->operation = 0;
+            modificationResult(*state, operation, 500, state->committedDirection);
+        }
+        return true;
+    }
+
+    void cancelModification(int64_t token, int64_t operation) {
+        auto* state = callForToken(token);
+        if (!state || !state->session.isValid() || state->recovering) return;
+        if (state->answerDeferred && !state->answerDeferredRemote && state->operation == operation) {
+            state->cancelled = true;
+            recoverModification(*state);
+            return;
+        }
+        // The answer may already be queued to Java when its deadline wins.
+        if (!state->operation && state->lastSuccessfulOperation == operation) {
+            state->operation = operation;
+            state->lastSuccessfulOperation = 0;
+            negotiatedDirection(*state);
+            recoverModification(*state);
+            return;
+        }
+        if (state->operation != operation) return;
+        state->cancelled = true;
+        if (state->session->cancelOfferRetry()) {
+            state->operation = 0;
+            modificationResult(*state, operation, 408, state->committedDirection);
+        }
+    }
+
+    void recoverModification(CallState& state) {
+        if (state.frozen || state.remoteOperation) { state.recoveryDeferred = true; return; }
+        state.recoveryDeferred = false;
+        try {
+            resip::HeaderFieldValue hfv(state.previousSdp.data(), state.previousSdp.size());
+            resip::SdpContents previous(hfv, resip::Mime("application", "sdp"));
+            advanceOrigin(state, previous);
+            state.recovering = true;
+            state.cancelled = false;
+            state.session->setOfferRetryLimit(1);
+            state.session->provideOffer(previous);
+        } catch (...) { if (state.session.isValid()) state.session->end(); }
+    }
+
+    bool answerSession(int64_t token, int64_t operation, const std::string& answer) {
+        auto* state = callForToken(token);
+        if (!state || state->remoteOperation != operation || !state->session.isValid()) return false;
+        auto h = state->session;
+        try {
+            if (answer.empty() || state->frozen) {
+                state->remoteOperation = 0;
+                h->reject(488);
+                if (state->recoveryDeferred && state->operation && !state->frozen) recoverModification(*state);
+                return true;
+            }
+            resip::HeaderFieldValue hfv(answer.data(), answer.size());
+            resip::SdpContents sdp(hfv, resip::Mime("application", "sdp"));
+            int direction = audioDirection(sdp);
+            if (direction < 0) {
+                state->remoteOperation = 0;
+                h->reject(488);
+                if (state->recoveryDeferred && state->operation && !state->frozen) recoverModification(*state);
+                return true;
+            }
+            state->localDirection = direction;
+            constrainVideoAnswer(sdp, h);
+            advanceOrigin(*state, sdp);
+            state->pendingRemoteDirection = intersectDirection(direction, state->remoteDirection);
+            h->provideAnswer(sdp);
+            state->remoteAnswered = true;
+            LOGI("Remote offer answered direction=%d awaitingAck=%d",
+                 direction, state->remoteAwaitingAck ? 1 : 0);
+            if (!state->remoteAwaitingAck) remoteCommitted(*state);
+            return true;
+        } catch (...) {
+            state->remoteOperation = 0;
+            try { h->reject(488); } catch (...) {}
+            if (state->recoveryDeferred && state->operation && !state->frozen) recoverModification(*state);
+            return false;
+        }
+    }
+
+    bool rejectSessionOffer(int64_t token, int64_t operation, int status) {
+        auto* state = callForToken(token);
+        if (!state || state->remoteOperation != operation || !state->session.isValid()) return false;
+        if (status != 488 && status != 491) return false;
+        state->remoteOperation = 0;
+        state->session->reject(status);
+        if (state->recoveryDeferred && state->operation && !state->frozen) recoverModification(*state);
+        return true;
+    }
+
+    static int intersectDirection(int local, int remote) {
+        return (local & 1 && remote & 2 ? 1 : 0) | (local & 2 && remote & 1 ? 2 : 0);
+    }
+
+    static jbyteArray sdpBytes(JNIEnv* env, const std::string& raw) {
+        if (raw.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) return nullptr;
+        const auto size = static_cast<jsize>(raw.size());
+        jbyteArray bytes = env->NewByteArray(size);
+        if (!bytes) return nullptr;
+        env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte*>(raw.data()));
+        if (env->ExceptionCheck()) { env->DeleteLocalRef(bytes); return nullptr; }
+        return bytes;
+    }
+
+    static jstring sdpString(JNIEnv* env, const std::string& text) {
+        // SDP uses ordinary UTF-8, whereas NewStringUTF expects JNI modified UTF-8.
+        // Preserve valid Unicode and replace malformed scalars without changing SDP admission.
+        if (text.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) return nullptr;
+        std::vector<jchar> utf16;
+        utf16.reserve(text.size());
+        for (size_t i = 0; i < text.size();) {
+            const auto first = static_cast<unsigned char>(text[i]);
+            uint32_t scalar = first;
+            size_t length = 1;
+            if (first >= 0xc2 && first <= 0xdf) { scalar = first & 0x1f; length = 2; }
+            else if (first >= 0xe0 && first <= 0xef) { scalar = first & 0x0f; length = 3; }
+            else if (first >= 0xf0 && first <= 0xf4) { scalar = first & 0x07; length = 4; }
+            bool valid = first < 0x80 || length > 1;
+            valid = valid && length <= text.size() - i;
+            for (size_t j = 1; valid && j < length; ++j) {
+                const auto next = static_cast<unsigned char>(text[i + j]);
+                valid = (next & 0xc0) == 0x80;
+                scalar = (scalar << 6) | (next & 0x3f);
+            }
+            valid = valid && !(length == 2 && scalar < 0x80)
+                    && !(length == 3 && scalar < 0x800) && !(length == 4 && scalar < 0x10000)
+                    && scalar <= 0x10ffff && !(scalar >= 0xd800 && scalar <= 0xdfff);
+            if (!valid) { scalar = 0xfffd; length = 1; }
+            i += length;
+            if (scalar <= 0xffff) utf16.push_back(static_cast<jchar>(scalar));
+            else {
+                scalar -= 0x10000;
+                utf16.push_back(static_cast<jchar>(0xd800 | (scalar >> 10)));
+                utf16.push_back(static_cast<jchar>(0xdc00 | (scalar & 0x3ff)));
+            }
+        }
+        return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
+    }
+
+    template <class Codecs> static const typename Codecs::value_type* selectCodec(
+            const Codecs& codecs, const resip::Data& preferred, int rate, int preferredPayload = -1) {
+        if (preferredPayload >= 0) {
+            for (const auto& codec : codecs) {
+                if (codec.payloadType() == preferredPayload
+                        && !resip::isEqualNoCase(codec.getName(), "telephone-event")
+                        && (preferred.empty() || (resip::isEqualNoCase(codec.getName(), preferred)
+                                && codec.getRate() == rate))) return &codec;
+            }
+        }
+        const typename Codecs::value_type* fallback = nullptr;
+        for (const auto& codec : codecs) {
+            if (resip::isEqualNoCase(codec.getName(), "telephone-event")) continue;
+            if (!fallback) fallback = &codec;
+            if (preferred.empty() || (resip::isEqualNoCase(codec.getName(), preferred)
+                    && codec.getRate() == rate)) return &codec;
+        }
+        return preferred.empty() ? fallback : nullptr;
+    }
+
+    struct NegotiatedCodec {
+        int pt = -1;
+        int rate = 0;
+        resip::Data name;
+        resip::Data fmtp;
+    };
+
+    template <class Medium> static NegotiatedCodec negotiatedCodec(
+            const Medium& peer, const Medium* local, bool remoteOffer, bool preferLocal) {
+        const auto* answered = local ? selectCodec(local->codecs(), resip::Data::Empty, 0) : nullptr;
+        const auto* selected = selectCodec(peer.codecs(),
+                preferLocal && answered ? answered->getName() : resip::Data::Empty,
+                answered ? answered->getRate() : 0,
+                preferLocal && answered ? answered->payloadType() : -1);
+        if (!selected) return {};
+        NegotiatedCodec result;
+        result.pt = selected->payloadType();
+        result.rate = selected->getRate();
+        result.name = selected->getName();
+        result.fmtp = remoteOffer && answered ? answered->parameters() : selected->parameters();
+        return result;
+    }
+
+    static const resip::SdpContents::Session::Medium* findMedium(
+            const resip::SdpContents* sdp, const char* name) {
+        if (sdp) for (const auto& media : sdp->session().media()) {
+            if (media.name() == name) return &media;
+        }
+        return nullptr;
+    }
+
+    enum class SdpEvent { LocalOffer, LocalAnswer, RemoteOffer, RemoteAnswer };
+
+    struct SdpStamp {
+        bool valid = false;
+        unsigned int sequence = 0;
+        int method = 0;
+        int status = 0;
+    };
+
+    static bool acceptSdpDiagnostic(std::array<SdpStamp, 4>& stamps, SdpEvent event,
+                                    unsigned int sequence, int method, int status) {
+        auto& stamp = stamps[static_cast<unsigned int>(event)];
+        if (stamp.valid && stamp.sequence == sequence && stamp.method == method
+                && stamp.status == status) return false;
+        stamp = {true, sequence, method, status};
+        return true;
+    }
+
+    static std::string trimSdpNumber(const std::string& text) {
+        const auto first = text.find_first_not_of(" \t");
+        if (first == std::string::npos) return {};
+        const auto last = text.find_last_not_of(" \t");
+        return text.substr(first, last - first + 1);
+    }
+
+    static int sdpDiagnosticNumber(const std::string& text, int maximum) {
+        const auto value = trimSdpNumber(text);
+        if (value.empty()) return -2;
+        int number = 0;
+        for (char c : value) {
+            if (c < '0' || c > '9' || number > (maximum - (c - '0')) / 10) return -2;
+            number = number * 10 + c - '0';
+        }
+        return number <= maximum ? number : -2;
+    }
+
+    static int sdpDiagnosticParameter(const resip::Data& fmtp, const char* key, bool modeSet) {
+        std::istringstream fields(std::string(fmtp.c_str()));
+        int result = -1;
+        bool seen = false;
+        for (std::string field; std::getline(fields, field, ';');) {
+            const auto equal = field.find('=');
+            if (equal == std::string::npos) continue;
+            if (!resip::isEqualNoCase(resip::Data(trimSdpNumber(field.substr(0, equal))), key)) continue;
+            if (seen) return -2;
+            seen = true;
+            const auto value = trimSdpNumber(field.substr(equal + 1));
+            if (!modeSet) result = sdpDiagnosticNumber(value, 1);
+            else {
+                if (value.empty() || value.back() == ',') return -2;
+                std::istringstream modes(value);
+                result = 0;
+                for (std::string mode; std::getline(modes, mode, ',');) {
+                    const int number = sdpDiagnosticNumber(mode, 8);
+                    if (number < 0) return -2;
+                    result |= 1 << number;
+                }
+                if (!result) return -2;
+            }
+        }
+        return result;
+    }
+
+    static const char* diagnosticCodecName(const resip::Data& name) {
+        for (const char* allowed : {"AMR-WB", "AMR", "PCMA", "PCMU", "H264", "H265",
+                                    "VP8", "VP9", "telephone-event"}) {
+            if (resip::isEqualNoCase(name, allowed)) return allowed;
+        }
+        return "other";
+    }
+
+    static std::string diagnosticModes(int mask) {
+        if (mask == -1) return "absent";
+        if (mask < 0 || mask > 511) return "invalid";
+        std::string modes;
+        for (int mode = 0; mode <= 8; ++mode) if (mask & (1 << mode)) {
+            if (!modes.empty()) modes += ',';
+            modes += std::to_string(mode);
+        }
+        return modes;
+    }
+
+    static std::string sdpSummary(SdpEvent event, const resip::SdpContents& sdp) {
+        const char* phase = event == SdpEvent::LocalOffer ? "local_offer" :
+                event == SdpEvent::LocalAnswer ? "local_answer" :
+                event == SdpEvent::RemoteOffer ? "remote_offer" : "remote_answer";
+        std::ostringstream out;
+        out << "SDP " << phase;
+        for (const auto& media : sdp.session().media()) {
+            const bool audio = media.name() == "audio";
+            if (!audio && media.name() != "video") continue;
+            const char* kind = audio ? "audio" : "video";
+            const int direction = audio ? audioDirection(sdp) : mediaDirection(sdp, "video");
+            int ptime = -1;
+            if (media.exists("ptime")) {
+                const auto& values = media.getValues("ptime");
+                ptime = values.size() == 1 ? sdpDiagnosticNumber(values.front().c_str(), 240) : -2;
+                if (ptime == 0) ptime = -2;
+            }
+            unsigned int count = 0;
+            for (const auto& codec : media.codecs()) {
+                if (++count > 16) break;
+                const int payload = codec.payloadType();
+                const bool amr = resip::isEqualNoCase(codec.getName(), "AMR")
+                        || resip::isEqualNoCase(codec.getName(), "AMR-WB");
+                const int octetValue = amr ? sdpDiagnosticParameter(codec.parameters(), "octet-align", false) : -1;
+                const int octet = amr && octetValue == -1 ? 0 : octetValue;
+                const int modes = amr ? sdpDiagnosticParameter(codec.parameters(), "mode-set", true) : -1;
+                out << " [" << kind << " dir=" << direction << " codec=" << diagnosticCodecName(codec.getName())
+                    << " pt=" << (payload >= 0 && payload <= 127 ? payload : -1)
+                    << " octet_align=" << octet << " mode_set=" << diagnosticModes(modes)
+                    << " ptime=" << ptime << ']';
+            }
+        }
+        return out.str();
+    }
+
+    void logSdpOnce(resip::InviteSessionHandle h, const resip::SipMessage& msg,
+                    SdpEvent event, const resip::SdpContents& sdp) {
+        if (!h.isValid()) return;
+        try {
+            const int status = msg.isResponse() ? msg.header(resip::h_StatusLine).statusCode() : 0;
+            if (!acceptSdpDiagnostic(mSdpStamps[h.getId()], event,
+                    msg.header(resip::h_CSeq).sequence(), static_cast<int>(msg.method()), status)) return;
+            const auto summary = sdpSummary(event, sdp);
+            LOGI("%s", summary.c_str());
+        } catch (...) { LOGI("SDP summary unavailable"); }
+    }
+
+    void logInitialOffer(const resip::SdpContents& sdp) {
+        try {
+            const auto summary = sdpSummary(SdpEvent::LocalOffer, sdp);
+            LOGI("%s", summary.c_str());
+        } catch (...) { LOGI("SDP summary unavailable"); }
+    }
+
+    static void advanceOrigin(CallState& state, resip::SdpContents& sdp) {
+        uint64_t version = sdp.session().origin().getVersion();
+        if (state.session.isValid()) {
+            const auto* current = dynamic_cast<const resip::SdpContents*>(&state.session->getLocalOfferAnswer());
+            if (current) {
+                const auto currentVersion = current->session().origin().getVersion();
+                if (currentVersion > version) version = currentVersion;
+                sdp.session().origin() = current->session().origin();
+            }
+        }
+        if (state.originVersion > version) version = state.originVersion;
+        if (version == UINT64_MAX) throw std::runtime_error("SDP version exhausted");
+        state.originVersion = version + 1;
+        sdp.session().origin().getVersion() = state.originVersion;
+    }
+
+    static int audioDirection(const resip::SdpContents& sdp) {
+        const int direction = mediaDirection(sdp, "audio");
+        return direction >= 0 && zeroAudioAddress(sdp) ? 0 : direction;
+    }
+
+    static bool zeroAudioAddress(const resip::SdpContents& sdp) {
+        for (const auto& media : sdp.session().media()) {
+            if (media.name() != "audio") continue;
+            const auto connections = media.getConnections();
+            return !connections.empty() && connections.front().getAddress() == "0.0.0.0";
+        }
+        return false;
+    }
+
+    static bool updateAudioEndpoint(const CallState* state, const std::string& address) {
+        return address != "0.0.0.0" || !state || !state->hasRemoteAudioEndpoint;
+    }
+
+    static void constrainVideoAnswer(resip::SdpContents& answer, resip::InviteSessionHandle h) {
+        const auto* remote = dynamic_cast<const resip::SdpContents*>(&h->getProposedRemoteOfferAnswer());
+        if (!remote) return;
+        const int localDirection = mediaDirection(answer, "video");
+        const int remoteDirection = mediaDirection(*remote, "video");
+        const int direction = localDirection >= 0 && remoteDirection >= 0
+                ? intersectDirection(localDirection, remoteDirection) : 0;
+        for (auto& media : answer.session().media()) {
+            if (media.name() != "video") continue;
+            for (const auto& name : {"sendrecv", "sendonly", "recvonly", "inactive"}) media.clearAttribute(name);
+            media.addAttribute(direction == 3 ? "sendrecv" : direction == 1 ? "sendonly" : direction == 2 ? "recvonly" : "inactive");
+        }
+    }
+
+    static int mediaDirection(const resip::SdpContents& sdp, const char* requested) {
+        const auto& session = sdp.session();
+        for (const auto& media : session.media()) {
+            if (media.name() != requested) continue;
+            if (!media.port()) return 0;
+            // A detached copy exposes media attributes without session inheritance.
+            const auto mediaAttributes = media;
+            int direction = -1, count = 0;
+            for (const auto& name : {"sendrecv", "sendonly", "recvonly", "inactive"}) {
+                if (mediaAttributes.exists(name)) {
+                    if (mediaAttributes.getValues(name).size() != 1) return -1;
+                    ++count;
+                    direction = std::string(name) == "sendrecv" ? 3 : std::string(name) == "sendonly" ? 1 : std::string(name) == "recvonly" ? 2 : 0;
+                }
+            }
+            if (count) return count == 1 ? direction : -1;
+            count = 0;
+            for (const auto& name : {"sendrecv", "sendonly", "recvonly", "inactive"}) {
+                if (session.exists(name)) {
+                    if (session.getValues(name).size() != 1) return -1;
+                    ++count;
+                    direction = std::string(name) == "sendrecv" ? 3 : std::string(name) == "sendonly" ? 1 : std::string(name) == "recvonly" ? 2 : 0;
+                }
+            }
+            return count ? (count == 1 ? direction : -1) : 3;
+        }
+        return -1;
+    }
+
     void beginOutgoing(OutgoingCallDialogSet& dialogSet) {
         std::lock_guard<std::mutex> g(mMu);
+        forgetEnded();
         mOutgoing = dialogSet.getHandle();
         mActive = resip::ClientInviteSessionHandle::NotValid();
+        if (dialogSet.token) {
+            CallState state;
+            state.listener = dialogSet.listener;
+            state.set = dialogSet.getHandle();
+            mCalls.emplace(dialogSet.token, std::move(state));
+        }
     }
 
     void endOutgoing() {
@@ -1187,7 +1885,7 @@ public:
             if (call->locallyEnded) return;
             call->locallyEnded = true;
             connected = call->connected;
-            active = mActive;
+            active = call->winner;
         }
         // Ending one early dialog sends BYE; ending its set sends CANCEL.
         if (connected && active.isValid()) active->end();
@@ -1196,6 +1894,19 @@ public:
 
     void callSetupFailed(const ListenerSlot& listener) {
         upcall(gIds.callFailure, 500, "Call setup failed", &listener);
+    }
+
+    void outgoingSetupFailed(int64_t token, const ListenerSlot& listener) {
+        auto* state = callForToken(token);
+        if (state) {
+            state->ended = true;
+            if (state->set.isValid()) {
+                auto* call = dynamic_cast<OutgoingCallDialogSet*>(state->set.get());
+                if (call) { call->locallyEnded = true; call->terminalReported = true; }
+            }
+        }
+        // A set adopted by DUM is never deleted from an enqueue/send failure path.
+        callSetupFailed(listener);
     }
 
     resip::ClientInviteSessionHandle takeActive() {
@@ -1212,6 +1923,10 @@ public:
         mActive = resip::ClientInviteSessionHandle::NotValid();
         mOutgoing = resip::AppDialogSetHandle::NotValid();
         mServerByCallId.clear();
+        mCalls.clear();
+        mInitialIncomingOffers.clear();
+        mRejectedIncomingMappings.clear();
+        mSdpStamps.clear();
     }
 
     /** Look up a live ServerInviteSession by Call-ID. Used by the
@@ -1231,7 +1946,70 @@ public:
         mServerByCallId.erase(callId);
     }
 
+    bool isInitialIncoming(resip::InviteSessionHandle h) {
+        return h.isValid() && !h->isConnected()
+                && dynamic_cast<resip::ServerInviteSession*>(h.get())
+                && mInitialIncomingOffers.insert(h.getId()).second;
+    }
+
 private:
+    std::unordered_map<int64_t, CallState> mCalls;
+    std::unordered_map<unsigned long, std::array<SdpStamp, 4>> mSdpStamps;
+    std::unordered_set<unsigned long> mInitialIncomingOffers;
+    int64_t mNextRemoteOperation = -1;
+
+    void forgetEnded() {
+        for (auto it = mCalls.begin(); it != mCalls.end();) {
+            if (it->second.ended) it = mCalls.erase(it); else ++it;
+        }
+    }
+
+    template <class Action> bool withListener(const ListenerSlot& slot, Action action) {
+        bool attached = false;
+        JNIEnv* env = attachJni(&attached);
+        if (!env) return false;
+        bool delivered = false;
+        {
+            ScopedListener listener(env, slot);
+            if (listener) { action(env, listener.get()); delivered = true; }
+        }
+        if (env->ExceptionCheck()) { env->ExceptionClear(); delivered = false; }
+        if (attached) gJvm->DetachCurrentThread();
+        return delivered;
+    }
+
+    void remoteCommitted(CallState& state) {
+        if (state.ended) return;
+        if (state.frozen) { state.remoteCommitDeferred = true; return; }
+        state.remoteCommitDeferred = false;
+        const auto operation = state.remoteOperation;
+        state.remoteOperation = 0;
+        state.remoteAwaitingAck = false;
+        state.remoteAnswered = false;
+        state.committedDirection = state.pendingRemoteDirection;
+        LOGI("Remote offer committed direction=%d", state.committedDirection);
+        if (state.session.isValid()) {
+            try {
+                const auto* remote = dynamic_cast<const resip::SdpContents*>(&state.session->getRemoteOfferAnswer());
+                if (remote) deliverAnswer(state.session, *remote, true);
+            } catch (...) { state.session->end(); return; }
+        }
+        if (state.ended || !state.session.isValid() || state.session->isTerminated()) return;
+        if (state.listener && operation) withListener(*state.listener, [&](JNIEnv* env, jobject listener) {
+            env->CallVoidMethod(listener, gIds.callRemoteCommitted,
+                    (jlong)operation, (jint)state.committedDirection);
+        });
+        if (state.recoveryDeferred && state.operation && !state.frozen) recoverModification(state);
+    }
+
+    const ListenerSlot& listenerForSession(resip::InviteSessionHandle h) {
+        auto* state = callForSession(h);
+        if (state && state->listener) return *state->listener;
+        return h.isValid() ? listenerFor(h->getAppDialogSet()) : emptyListener();
+    }
+
+    static const ListenerSlot& emptyListener() { static const ListenerSlot empty; return empty; }
+
     const ListenerSlot& listenerFor(resip::AppDialogSetHandle set) {
         static const ListenerSlot empty;
         if (!set.isValid()) return empty;
@@ -1254,7 +2032,7 @@ private:
                 env->DeleteLocalRef(jr);
             }
         }
-        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
 
@@ -1285,21 +2063,36 @@ public:
                 fromUri = ss.str();
             }
         } catch (...) {}
-        LOGI("INVITE onNewSession (server) Call-ID=%s From=%s",
-             callId.c_str(), fromUri.c_str());
+        LOGI("INVITE onNewSession (server)");
+        bool collision = false;
         {
             std::lock_guard<std::mutex> g(mMu);
-            if (!callId.empty()) mServerByCallId[callId] = h;
-            mPendingIncomingCallId = callId;
-            mPendingIncomingFromUri = fromUri;
+            if (!callId.empty()) {
+                const auto it = mServerByCallId.find(callId);
+                collision = it != mServerByCallId.end() && it->second.isValid()
+                        && !it->second->isTerminated() && it->second.getId() != h.getId();
+                if (!collision) mServerByCallId[callId] = h;
+            }
+            if (!collision) {
+                mPendingIncomingCallId = callId;
+                mPendingIncomingFromUri = fromUri;
+            }
+        }
+        if (collision) {
+            // reject() calls onTerminated synchronously: never hold mMu here.
+            mRejectedIncomingMappings.insert(h.getId());
+            LOGI("F2 duplicateServerMapping rejected=1 preservedLiveSession=1");
+            h->reject(491);
         }
     }
     void onFailure(resip::ClientInviteSessionHandle h, const resip::SipMessage& msg) override {
         if (!h.isValid() || !shouldReportOutgoingTerminal(h->getSessionHandle())) return;
+        mSdpStamps.erase(h.getId());
         const int code = msg.header(resip::h_StatusLine).statusCode();
-        const std::string r = msg.header(resip::h_StatusLine).reason().c_str();
-        LOGE("INVITE onFailure: %d %s", code, r.c_str());
-        upcall(gIds.callFailure, code, r, &listenerFor(h->getAppDialogSet()));
+        LOGE("INVITE onFailure: %d", code);
+        upcall(gIds.callFailure, code, "SIP failure", &listenerFor(h->getAppDialogSet()));
+        auto* state = callForSession(h->getSessionHandle());
+        if (state) { state->ended = true; state->operation = 0; state->remoteOperation = 0; }
     }
     void onEarlyMedia(resip::ClientInviteSessionHandle, const resip::SipMessage&,
                       const resip::SdpContents&) override {
@@ -1309,10 +2102,11 @@ public:
         if (!isCurrentOutgoing(h)) return;
         const int code = msg.header(resip::h_StatusLine).statusCode();
         const std::string r = msg.header(resip::h_StatusLine).reason().c_str();
-        LOGI("INVITE onProvisional: %d %s", code, r.c_str());
+        LOGI("INVITE onProvisional: %d", code);
         upcall(gIds.callProvisional, code, r, &listenerFor(h->getAppDialogSet()));
     }
     void onConnected(resip::ClientInviteSessionHandle h, const resip::SipMessage& msg) override {
+        if (!h.isValid()) return;
         const int code = msg.header(resip::h_StatusLine).statusCode();
         LOGI("INVITE onConnected (client): %d", code);
         bool accept;
@@ -1320,12 +2114,14 @@ public:
             std::lock_guard<std::mutex> g(mMu);
             auto set = h->getAppDialogSet();
             auto* call = set.isValid() ? dynamic_cast<OutgoingCallDialogSet*>(set.get()) : nullptr;
-            accept = call && set == mOutgoing && !call->locallyEnded
-                    && (!call->connected || mActive == h);
+            accept = call && !call->locallyEnded && !call->terminalReported
+                    && (!call->connected || call->winner == h);
             if (accept) {
                 call->connected = true;
                 call->winner = h;
                 mActive = h;
+                auto* state = callForToken(call->token);
+                if (state) state->session = h->getSessionHandle();
             }
         }
         if (!accept) {
@@ -1336,7 +2132,7 @@ public:
             if (msg.exists(resip::h_SessionExpires)) {
                 std::stringstream ss;
                 msg.header(resip::h_SessionExpires).encode(ss);
-                LOGI("INVITE 200 OK Session-Expires: %s", ss.str().c_str());
+                LOGI("INVITE 200 OK Session-Expires: %s", hamelinports::maskedLogValue(ss.str()).c_str());
             } else {
                 LOGI("INVITE 200 OK has NO Session-Expires header");
             }
@@ -1349,19 +2145,21 @@ public:
                 for (const auto& t : msg.header(resip::h_Requires)) {
                     ss << t.value().c_str() << " ";
                 }
-                LOGI("INVITE 200 OK Require: %s", ss.str().c_str());
+                LOGI("INVITE 200 OK Require: %s", hamelinports::maskedLogValue(ss.str()).c_str());
             }
             if (msg.exists(resip::h_Supporteds)) {
                 std::stringstream ss;
                 for (const auto& t : msg.header(resip::h_Supporteds)) {
                     ss << t.value().c_str() << " ";
                 }
-                LOGI("INVITE 200 OK Supported: %s", ss.str().c_str());
+                LOGI("INVITE 200 OK Supported: %s", hamelinports::maskedLogValue(ss.str()).c_str());
             }
         } catch (const std::exception& e) {
-            LOGE("onConnected dump failed: %s", e.what());
+            LOGE("onConnected dump failed: %s", hamelinports::maskedLogValue(e.what()).c_str());
         }
-        upcall(gIds.callConnected, code, "", &listenerFor(h->getAppDialogSet()));
+        auto* state = callForSession(h->getSessionHandle());
+        if (state) notifyConnected(*state, code, false);
+        else upcall(gIds.callConnected, code, "", &listenerFor(h->getAppDialogSet()));
     }
     void onConnected(resip::InviteSessionHandle h, const resip::SipMessage&) override {
         /* SERVER side: DUM fires this synchronously inside accept(200),
@@ -1369,47 +2167,45 @@ public:
          * onConnectedConfirmed). The MO side uses the ClientInviteSession
          * overload; here we cover MT and route the "call-is-up" event to
          * the same upcall so the Java MT session starts media. */
-        if (!h->getAppDialogSet().isValid()) return;
+        if (!h.isValid()) return;
         LOGI("INVITE onConnected (server side: 200 OK sent)");
-        upcall(gIds.callConnected, 200, "");
+        auto* state = callForSession(h);
+        if (state && state->ended) { h->end(); return; }
+        const auto* remote = dynamic_cast<const resip::SdpContents*>(&h->getRemoteOfferAnswer());
+        if (remote) deliverAnswer(h, *remote, true);
+        if (!h.isValid() || h->isTerminated() || (state && state->ended)) return;
+        if (state) notifyConnected(*state, 200, true);
+        else upcall(gIds.callConnected, 200, "", &listenerForSession(h));
     }
     void onTerminated(resip::InviteSessionHandle h,
                       resip::InviteSessionHandler::TerminatedReason reason,
                       const resip::SipMessage* msg) override {
+        if (!h.isValid()) return;
+        if (mRejectedIncomingMappings.erase(h.getId())) return;
+        LOGI("INVITE onTerminated reason=%d", (int)reason);
+        const auto* terminalState = callForSession(h);
+        const int terminalStatus = terminalState && terminalState->ackTimedOut ? 408 : (int)reason;
+        const std::string terminalReason = terminalStatus == 408 ? "ACK timeout" : "";
+        mSdpStamps.erase(h.getId());
+        mInitialIncomingOffers.erase(h.getId());
         auto set = h->getAppDialogSet();
-        if (!set.isValid()) return;
-        if (dynamic_cast<OutgoingCallDialogSet*>(set.get())) {
+        if (set.isValid() && dynamic_cast<OutgoingCallDialogSet*>(set.get())) {
             if (!shouldReportOutgoingTerminal(h)) return;
             {
                 std::lock_guard<std::mutex> g(mMu);
                 if (set == mOutgoing) mActive = resip::ClientInviteSessionHandle::NotValid();
             }
             // Old sets own their listener; never clear a newer call or MT state.
-            upcall(gIds.callTerminated, (int)reason, "", &listenerFor(set));
+            upcall(gIds.callTerminated, terminalStatus, terminalReason, &listenerFor(set));
+            auto* state = callForSession(h);
+            if (state) { state->ended = true; state->operation = 0; state->remoteOperation = 0; }
             return;
         }
-        LOGI("INVITE onTerminated reason=%d", (int)reason);
-        if (msg != nullptr) {
-            try {
-                std::stringstream ss;
-                msg->encodeBrief(ss);
-                LOGI("INVITE onTerminated msg brief: %s", ss.str().c_str());
-                if (msg->exists(resip::h_Reasons)) {
-                    for (const auto& r : msg->header(resip::h_Reasons)) {
-                        std::stringstream rs;
-                        r.encode(rs);
-                        LOGI("INVITE onTerminated Reason: %s", rs.str().c_str());
-                    }
-                }
-            } catch (const std::exception& e) {
-                LOGE("INVITE onTerminated dump failed: %s", e.what());
-            }
-        }
+        const auto& terminalListener = listenerForSession(h);
         std::string cancelledCallId;
         bool wasMt = false;
         {
             std::lock_guard<std::mutex> g(mMu);
-            mActive = resip::ClientInviteSessionHandle::NotValid();
             /* MT side: on terminate, drop the Call-ID → server-handle
              * entry so a subsequent accept/reject on a stale Call-ID
              * returns NotValid cleanly. If msg is non-null we can
@@ -1432,16 +2228,18 @@ public:
                     }
                 } catch (...) {}
             } else {
-                /* No msg means a local teardown without a wire event
-                 * — safest is to drop all server entries (we track
-                 *   only one MT at a time anyway). */
-                if (!mServerByCallId.empty()) {
-                    wasMt = true;
-                    cancelledCallId = mServerByCallId.begin()->first;
+                for (auto it = mServerByCallId.begin(); it != mServerByCallId.end(); ++it) {
+                    if (it->second.isValid() && it->second.getId() == h.getId()) {
+                        wasMt = true;
+                        cancelledCallId = it->first;
+                        mServerByCallId.erase(it);
+                        break;
+                    }
                 }
-                mServerByCallId.clear();
-                mPendingIncomingCallId.clear();
-                mPendingIncomingFromUri.clear();
+                if (mPendingIncomingCallId == cancelledCallId) {
+                    mPendingIncomingCallId.clear();
+                    mPendingIncomingFromUri.clear();
+                }
             }
         }
         /* MT pre-accept CANCEL / BYE: framework still thinks the
@@ -1459,38 +2257,84 @@ public:
                     if (listener) {
                         jstring jCid = env->NewStringUTF(cancelledCallId.c_str());
                         env->CallVoidMethod(listener.get(),
-                                gIds.incomingCancelled, jCid, (jint)reason);
+                                gIds.incomingCancelled, jCid, (jint)terminalStatus);
                         env->DeleteLocalRef(jCid);
                     }
                 }
                 if (env->ExceptionCheck()) {
-                    env->ExceptionDescribe();
+                    LOGE("JNI callback failed");
                     env->ExceptionClear();
                 }
                 if (attached) gJvm->DetachCurrentThread();
             }
         }
-        upcall(gIds.callTerminated, (int)reason, "", &listenerFor(h->getAppDialogSet()));
+        upcall(gIds.callTerminated, terminalStatus, terminalReason, &terminalListener);
+        auto* state = callForSession(h);
+        if (state) { state->ended = true; state->operation = 0; state->remoteOperation = 0; }
     }
-    void onForkDestroyed(resip::ClientInviteSessionHandle) override {}
+    void onForkDestroyed(resip::ClientInviteSessionHandle h) override { mSdpStamps.erase(h.getId()); }
     void onRedirected(resip::ClientInviteSessionHandle, const resip::SipMessage&) override {}
-    void onAnswer(resip::InviteSessionHandle h, const resip::SipMessage&,
+    void onAnswer(resip::InviteSessionHandle h, const resip::SipMessage& msg,
                   const resip::SdpContents& sdp) override {
+        logSdpOnce(h, msg, SdpEvent::RemoteAnswer, sdp);
+        deliverAnswer(h, sdp, false);
+    }
+
+    void onRemoteSdpChanged(resip::InviteSessionHandle h, const resip::SipMessage& msg,
+                            const resip::SdpContents& sdp) override {
+        logSdpOnce(h, msg, SdpEvent::RemoteAnswer, sdp);
+        deliverAnswer(h, sdp, false, true);
+    }
+
+    void deliverAnswer(resip::InviteSessionHandle h, const resip::SdpContents& sdp,
+                       bool remote, bool refreshed = false) {
+        if (!h.isValid()) return;
         auto set = h->getAppDialogSet();
         if (!set.isValid()) return;
         if (dynamic_cast<OutgoingCallDialogSet*>(set.get())) {
             std::lock_guard<std::mutex> g(mMu);
             auto* call = static_cast<OutgoingCallDialogSet*>(set.get());
-            if (set != mOutgoing || call->locallyEnded || (call->connected
-                    && (!mActive.isValid() || mActive.getId() != h.getId()))) return;
+            if (call->locallyEnded || call->terminalReported || (call->connected
+                    && (!call->winner.isValid() || call->winner.getId() != h.getId()))) return;
+        }
+        auto* state = callForSession(h);
+        if (state && state->ended) return;
+        if (state && state->frozen) {
+            state->answerDeferred = true;
+            state->answerDeferredRemote = remote;
+            state->answerDeferredRefresh = refreshed;
+            return;
+        }
+        const int remoteDirection = audioDirection(sdp);
+        if (remoteDirection < 0) { illegalNegotiation(h); return; }
+        int localDirection = 3;
+        const resip::SdpContents* localSdp = nullptr;
+        try {
+            localSdp = dynamic_cast<const resip::SdpContents*>(&h->getLocalOfferAnswer());
+            if (localSdp) localDirection = audioDirection(*localSdp);
+        } catch (...) {}
+        if (localDirection < 0 || (!remote && (remoteDirection & ~intersectDirection(3, localDirection)))) {
+            illegalNegotiation(h, !remote); return;
+        }
+        if (!remote) {
+            const auto* local = dynamic_cast<const resip::SdpContents*>(&h->getLocalOfferAnswer());
+            if (local) {
+                const int ours = mediaDirection(*local, "video"), theirs = mediaDirection(sdp, "video");
+                if (ours >= 0 && theirs >= 0 && (theirs & ~intersectDirection(3, ours))) {
+                    illegalNegotiation(h); return;
+                }
+            }
+        }
+        const int direction = intersectDirection(localDirection, remoteDirection);
+        if (state) {
+            state->session = h;
+            state->localDirection = localDirection;
+            state->remoteDirection = remoteDirection;
+            state->committedDirection = direction;
         }
         LOGI("INVITE onAnswer (remote SDP received)");
 
-        /* Walk the session's m-lines once. Audio fields drive the
-         * AMR-WB session (C.1 baseline); video fields — if present
-         * and accepted (port > 0) — drive a second SESSION_TYPE_VIDEO
-         * imsmedia session (C.2). Everything is logged so tcpdump
-         * captures can be cross-checked against our parser. */
+        // Endpoints come from the peer; codec parameters come from the committed answer.
         std::string audioIp, videoIp;
         int audioPort = 0, audioRtcpPort = 0, audioPt = -1, audioRate = 0;
         int videoPort = 0, videoRtcpPort = 0, videoPt = -1, videoRate = 0;
@@ -1507,113 +2351,149 @@ public:
             if (!conns.empty()) mip = conns.front().getAddress().c_str();
             if (mname == "audio") {
                 audioIp = mip; audioPort = mport; audioRtcpPort = mrtcp;
-                for (const auto& c : m.codecs()) {
-                    const std::string n(c.getName().c_str());
-                    if (n == "telephone-event") continue;
-                    audioPt    = c.payloadType();
-                    audioRate  = c.getRate();
-                    audioCodec = n;
-                    audioFmtp  = c.parameters().c_str();
-                    break;
-                }
-                LOGI("onAnswer m=audio port=%d rtcp=%d pt=%d %s/%d fmtp=[%s]",
-                     audioPort, audioRtcpPort, audioPt,
-                     audioCodec.c_str(), audioRate, audioFmtp.c_str());
+                const bool modification = remote || refreshed || (state && state->operation);
+                const auto codec = negotiatedCodec(m, findMedium(localSdp, "audio"), remote, modification);
+                audioPt = codec.pt; audioRate = codec.rate;
+                audioCodec = codec.name.c_str(); audioFmtp = codec.fmtp.c_str();
             } else if (mname == "video") {
                 videoIp = mip; videoPort = mport; videoRtcpPort = mrtcp;
-                const auto& codecs = m.codecs();
-                if (!codecs.empty()) {
-                    const auto& c = codecs.front();
-                    videoPt    = c.payloadType();
-                    videoRate  = c.getRate();
-                    videoCodec = c.getName().c_str();
-                    videoFmtp  = c.parameters().c_str();
-                }
+                const bool modification = remote || refreshed || (state && state->operation);
+                const auto codec = negotiatedCodec(m, findMedium(localSdp, "video"), remote, modification);
+                videoPt = codec.pt; videoRate = codec.rate;
+                videoCodec = codec.name.c_str(); videoFmtp = codec.fmtp.c_str();
                 /* port=0 means "video rejected by remote" per
                  * RFC 3264 §6.1. Keep the parsed values so Java
                  * can log "video rejected" distinctively. */
-                LOGI("onAnswer m=video port=%d rtcp=%d pt=%d %s/%d fmtp=[%s]%s",
-                     videoPort, videoRtcpPort, videoPt,
-                     videoCodec.c_str(), videoRate, videoFmtp.c_str(),
-                     (videoPort == 0) ? " (REJECTED)" : "");
             } else {
-                LOGI("onAnswer m=%s (ignored, port=%d)", mname.c_str(), mport);
+                LOGI("onAnswer ignored media");
             }
         }
 
-        if (audioPt < 0 || audioPort == 0 || audioIp.empty()) {
-            LOGE("onAnswer: SDP missing audio info (pt=%d port=%d ip=%s)",
-                 audioPt, audioPort, audioIp.c_str());
+        if ((audioPt < 0 || audioIp.empty()) && audioPort != 0) {
+            LOGE("onAnswer: unsupported audio");
+            if (!remote && (!state || !state->operation)) return;
+            illegalNegotiation(h);
             return;
         }
 
-        if (!listenerFor(h->getAppDialogSet()).isSet() || !gIds.callAnswer) return;
+        if (!listenerForSession(h).isSet() || !gIds.callAnswer) return;
         bool attached = false;
         JNIEnv* env = attachJni(&attached);
         if (!env) return;
 
         {  /* one listener reference for both upcalls, released before the detach */
-        ScopedListener listener(env, listenerFor(h->getAppDialogSet()));
+        ScopedListener listener(env, listenerForSession(h));
         /* Audio upcall — unchanged signature for compatibility. */
-        if (listener) {
-            jstring jIp    = env->NewStringUTF(audioIp.c_str());
-            jstring jName  = env->NewStringUTF(audioCodec.c_str());
-            jstring jFmtp  = env->NewStringUTF(audioFmtp.c_str());
+        if (listener && audioPort > 0 && updateAudioEndpoint(state, audioIp)) {
+            jstring jIp    = sdpString(env, audioIp);
+            jstring jName  = sdpString(env, audioCodec);
+            jstring jFmtp  = sdpString(env, audioFmtp);
             env->CallVoidMethod(listener.get(), gIds.callAnswer,
                                 jIp, (jint)audioPort, (jint)audioRtcpPort,
                                 (jint)audioPt, (jint)audioRate, jName, jFmtp);
             env->DeleteLocalRef(jIp);
             env->DeleteLocalRef(jName);
             env->DeleteLocalRef(jFmtp);
-            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
+            if (state && audioIp != "0.0.0.0") state->hasRemoteAudioEndpoint = true;
         }
 
         /* Video upcall — only when a video m-line was offered AND
          * accepted. */
         if (listener && videoPort > 0 && gIds.callAnswerVideo) {
             const std::string& vip = videoIp.empty() ? audioIp : videoIp;
-            jstring jIp    = env->NewStringUTF(vip.c_str());
-            jstring jName  = env->NewStringUTF(videoCodec.c_str());
-            jstring jFmtp  = env->NewStringUTF(videoFmtp.c_str());
+            jstring jIp    = sdpString(env, vip);
+            jstring jName  = sdpString(env, videoCodec);
+            jstring jFmtp  = sdpString(env, videoFmtp);
             env->CallVoidMethod(listener.get(), gIds.callAnswerVideo,
                                 jIp, (jint)videoPort, (jint)videoRtcpPort,
                                 (jint)videoPt, (jint)videoRate, jName, jFmtp);
             env->DeleteLocalRef(jIp);
             env->DeleteLocalRef(jName);
             env->DeleteLocalRef(jFmtp);
-            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
+        }
+        // Restore media only after the current endpoints have reached Java.
+        if (listener && !remote && (!state || !state->operation || state->cancelled)) {
+            env->CallVoidMethod(listener.get(), gIds.callNegotiatedDirection, (jint)direction);
         }
         }
 
         if (attached) gJvm->DetachCurrentThread();
+        if (state) negotiatedVideoDirection(*state);
+        if (!remote && state && state->operation) {
+            const auto operation = state->operation;
+            state->operation = 0;
+            if (state->cancelled) {
+                // SIP accepted after our deadline: explicitly restore the previous offer.
+                state->operation = operation;
+                recoverModification(*state);
+            } else if (state->recovering) {
+                state->recovering = false;
+                withListener(*state->listener, [&](JNIEnv* env, jobject listener) {
+                    env->CallVoidMethod(listener, gIds.callNegotiatedDirection, (jint)direction);
+                });
+                modificationResult(*state, operation, 408, direction);
+            } else {
+                state->lastSuccessfulOperation = operation;
+                modificationResult(*state, operation, 200, direction);
+            }
+        }
     }
     void onOffer(resip::InviteSessionHandle h, const resip::SipMessage& msg,
                  const resip::SdpContents& sdp) override {
-        /* Two callers: (a) initial MT INVITE with SDP offer (UAS,
-         * mPendingIncomingCallId set); (b) mid-call re-INVITE with
-         * new SDP offer (UAC, pending slot empty, existing session
-         * in ReceivedReinvite state). Distinguish by the pending
-         * field. */
+        if (!h.isValid()) return;
+        logSdpOnce(h, msg, SdpEvent::RemoteOffer, sdp);
+        if (audioDirection(sdp) < 0) { h->reject(488); return; }
+        if (h->isConnected()) {
+            auto* state = callForSession(h);
+            auto set = h->getAppDialogSet();
+            auto* outgoing = set.isValid() ? dynamic_cast<OutgoingCallDialogSet*>(set.get()) : nullptr;
+            if (!state || state->frozen || state->remoteOperation || state->ended || (outgoing &&
+                    (!outgoing->winner.isValid() || outgoing->winner.getId() != h.getId()))) {
+                h->reject(488);
+                return;
+            }
+            const int direction = audioDirection(sdp);
+            if (direction < 0) { h->reject(488); return; }
+            state->remoteOperation = mNextRemoteOperation--;
+            state->remoteDirection = direction;
+            state->remoteAwaitingAck = msg.method() == resip::INVITE;
+            state->remoteAnswered = false;
+            LOGI("Remote offer received direction=%d awaitingAck=%d",
+                 direction, state->remoteAwaitingAck ? 1 : 0);
+            std::ostringstream body;
+            sdp.encode(body);
+            const auto raw = body.str();
+            bool payloadDelivered = false;
+            const bool delivered = withListener(*state->listener, [&](JNIEnv* env, jobject listener) {
+                jbyteArray jSdp = sdpBytes(env, raw);
+                if (jSdp) {
+                    env->CallVoidMethod(listener, gIds.callRemoteOffer, (jlong)state->remoteOperation, jSdp);
+                    payloadDelivered = !env->ExceptionCheck();
+                    env->DeleteLocalRef(jSdp);
+                }
+            });
+            if (!delivered || !payloadDelivered) { state->remoteOperation = 0; h->reject(488); }
+            return;
+        }
+        if (!isInitialIncoming(h)) { h->reject(488); return; }
+        // Initial MT identity comes from this request, independent of other waiting dialogs.
         std::string callId, fromUri;
-        bool isReinvite = false;
         {
             std::lock_guard<std::mutex> g(mMu);
-            callId = mPendingIncomingCallId;
-            fromUri = mPendingIncomingFromUri;
+            if (msg.exists(resip::h_CallId)) callId = msg.header(resip::h_CallId).value().c_str();
+            if (msg.exists(resip::h_From)) {
+                std::ostringstream from;
+                msg.header(resip::h_From).uri().encode(from);
+                fromUri = from.str();
+            }
             /* Leave the pending fields populated — accept/reject
              * still need them for logging. Cleared on terminate. */
         }
         if (callId.empty()) {
-            /* Client-side session receiving an offer = mid-call
-             * re-INVITE. Extract Call-ID from the SIP message for
-             * logging; proceed to parse + upcall as a session-
-             * modify. */
-            isReinvite = true;
-            try {
-                if (msg.exists(resip::h_CallId))
-                    callId = msg.header(resip::h_CallId).value().c_str();
-            } catch (...) {}
-            LOGI("onOffer: mid-call re-INVITE on Call-ID=%s", callId.c_str());
+            h->reject(488);
+            return;
         }
 
         /* Audio and (optionally) video extracted from the incoming
@@ -1662,9 +2542,6 @@ public:
                     audioCodec = fbName;
                     audioFmtp  = fbFmtp;
                 }
-                LOGI("MT onOffer m=audio port=%d rtcp=%d pt=%d %s/%d fmtp=[%s]",
-                     audioPort, audioRtcpPort, audioPt,
-                     audioCodec.c_str(), audioRate, audioFmtp.c_str());
             } else if (mname == "video") {
                 videoIp = mip; videoPort = mport; videoRtcpPort = mrtcp;
                 const auto& codecs = m.codecs();
@@ -1675,103 +2552,64 @@ public:
                     videoCodec = c.getName().c_str();
                     videoFmtp  = c.parameters().c_str();
                 }
-                LOGI("MT onOffer m=video port=%d rtcp=%d pt=%d %s/%d fmtp=[%s]",
-                     videoPort, videoRtcpPort, videoPt,
-                     videoCodec.c_str(), videoRate, videoFmtp.c_str());
             } else {
-                LOGI("MT onOffer m=%s (ignored, port=%d)", mname.c_str(), mport);
+                LOGI("MT ignored media");
             }
         }
 
         if (audioPt < 0 || audioPort == 0 || audioIp.empty()) {
-            LOGE("onOffer: SDP missing audio info (pt=%d port=%d ip=%s) reinvite=%d",
-                 audioPt, audioPort, audioIp.c_str(), (int)isReinvite);
+            LOGE("onOffer: unsupported audio");
+            h->reject(488);
             return;
         }
-        LOGI("%s onOffer: callId=%s from=%s audio=%s:%d video=%s:%d",
-             isReinvite ? "RE-INVITE" : "MT",
-             callId.c_str(), fromUri.c_str(),
-             audioIp.c_str(), audioPort,
-             videoIp.empty() ? audioIp.c_str() : videoIp.c_str(), videoPort);
+        LOGI("INVITE offer parsed");
 
-        /* Re-INVITE dispatch: notify the MO call-session listener via
-         * a dedicated upcall; it'll build an SDP answer and call
-         * provideReinviteAnswer back into us. We pass BOTH audio and
-         * video params in one call so Java has the complete new
-         * offer shape in one hop. */
-        if (isReinvite) {
-            if (!listenerFor(h->getAppDialogSet()).isSet() || !gIds.callRemoteReinvite) {
-                LOGW("re-INVITE: no listener wired — rejecting implicitly (ignored)");
-                return;
-            }
-            bool reattached = false;
-            JNIEnv* re = attachJni(&reattached);
-            if (!re) return;
-            {
-                ScopedListener listener(re, listenerFor(h->getAppDialogSet()));
-                if (listener) {
-                    jstring jAIp     = re->NewStringUTF(audioIp.c_str());
-                    jstring jACodec  = re->NewStringUTF(audioCodec.c_str());
-                    jstring jAFmtp   = re->NewStringUTF(audioFmtp.c_str());
-                    const std::string& vip = videoIp.empty() ? audioIp : videoIp;
-                    jstring jVIp     = re->NewStringUTF(vip.c_str());
-                    jstring jVCodec  = re->NewStringUTF(videoCodec.c_str());
-                    jstring jVFmtp   = re->NewStringUTF(videoFmtp.c_str());
-                    re->CallVoidMethod(listener.get(), gIds.callRemoteReinvite,
-                                       jAIp, (jint)audioPort, (jint)audioRtcpPort,
-                                       (jint)audioPt, (jint)audioRate, jACodec, jAFmtp,
-                                       jVIp, (jint)videoPort, (jint)videoRtcpPort,
-                                       (jint)videoPt, (jint)videoRate, jVCodec, jVFmtp);
-                    re->DeleteLocalRef(jAIp);
-                    re->DeleteLocalRef(jACodec);
-                    re->DeleteLocalRef(jAFmtp);
-                    re->DeleteLocalRef(jVIp);
-                    re->DeleteLocalRef(jVCodec);
-                    re->DeleteLocalRef(jVFmtp);
-                }
-            }
-            if (re->ExceptionCheck()) { re->ExceptionDescribe(); re->ExceptionClear(); }
-            if (reattached) gJvm->DetachCurrentThread();
+        if (!bridgeIncomingCallListener(mBridge).isSet() || !gIds.incomingInvite) {
+            h->reject(500);
             return;
         }
-
-        if (!bridgeIncomingCallListener(mBridge).isSet() || !gIds.incomingInvite) return;
         bool attached = false;
         JNIEnv* env = attachJni(&attached);
-        if (!env) return;
+        if (!env) { h->reject(500); return; }
 
+        bool notified = false;
         {  /* one listener reference for both upcalls, released before the detach */
         ScopedListener listener(env, bridgeIncomingCallListener(mBridge));
         /* Audio upcall — unchanged signature. */
-        if (listener) {
-            jstring jCallId = env->NewStringUTF(callId.c_str());
-            jstring jFrom   = env->NewStringUTF(fromUri.c_str());
-            jstring jIp     = env->NewStringUTF(audioIp.c_str());
-            jstring jCodec  = env->NewStringUTF(audioCodec.c_str());
-            jstring jFmtp   = env->NewStringUTF(audioFmtp.c_str());
+        std::ostringstream incomingBody;
+        sdp.encode(incomingBody);
+        jbyteArray originalOffer = listener ? sdpBytes(env, incomingBody.str()) : nullptr;
+        if (listener && originalOffer) {
+            jstring jCallId = sdpString(env, callId);
+            jstring jFrom   = sdpString(env, fromUri);
+            jstring jIp     = sdpString(env, audioIp);
+            jstring jCodec  = sdpString(env, audioCodec);
+            jstring jFmtp   = sdpString(env, audioFmtp);
             env->CallVoidMethod(listener.get(), gIds.incomingInvite,
                                 jCallId, jFrom, jIp,
                                 (jint)audioPort, (jint)audioRtcpPort,
                                 (jint)audioPt, (jint)audioRate,
-                                jCodec, jFmtp);
+                                jCodec, jFmtp, originalOffer);
+            notified = !env->ExceptionCheck();
             env->DeleteLocalRef(jCallId);
             env->DeleteLocalRef(jFrom);
             env->DeleteLocalRef(jIp);
             env->DeleteLocalRef(jCodec);
             env->DeleteLocalRef(jFmtp);
-            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            env->DeleteLocalRef(originalOffer);
+            if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         }
 
         /* Video upcall — only fires when a video m-line with port>0
          * was offered. Sent *after* the audio upcall so Java has the
          * session already created via onIncomingInvite before
          * receiving the video annex. */
-        if (listener && videoPort > 0 && gIds.incomingInviteVideo) {
+        if (listener && notified && videoPort > 0 && gIds.incomingInviteVideo) {
             const std::string& vip = videoIp.empty() ? audioIp : videoIp;
-            jstring jCallId = env->NewStringUTF(callId.c_str());
-            jstring jIp     = env->NewStringUTF(vip.c_str());
-            jstring jCodec  = env->NewStringUTF(videoCodec.c_str());
-            jstring jFmtp   = env->NewStringUTF(videoFmtp.c_str());
+            jstring jCallId = sdpString(env, callId);
+            jstring jIp     = sdpString(env, vip);
+            jstring jCodec  = sdpString(env, videoCodec);
+            jstring jFmtp   = sdpString(env, videoFmtp);
             env->CallVoidMethod(listener.get(), gIds.incomingInviteVideo,
                                 jCallId, jIp,
                                 (jint)videoPort, (jint)videoRtcpPort,
@@ -1781,14 +2619,73 @@ public:
             env->DeleteLocalRef(jIp);
             env->DeleteLocalRef(jCodec);
             env->DeleteLocalRef(jFmtp);
-            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         }
         }
 
         if (attached) gJvm->DetachCurrentThread();
+        if (!notified) h->reject(500);
     }
-    void onOfferRequired(resip::InviteSessionHandle, const resip::SipMessage&) override {}
-    void onOfferRejected(resip::InviteSessionHandle, const resip::SipMessage*) override {}
+    void onOfferRequired(resip::InviteSessionHandle h, const resip::SipMessage&) override {
+        if (h.isValid()) h->reject(488);
+    }
+    void onReadyToSend(resip::InviteSessionHandle h, resip::SipMessage& msg) override {
+        try {
+            const auto method = msg.method();
+            if (method != resip::INVITE && method != resip::UPDATE && method != resip::ACK && method != resip::PRACK) return;
+            const auto* sdp = dynamic_cast<const resip::SdpContents*>(msg.getContents());
+            if (!sdp) return;
+            const bool answer = msg.isResponse() || method == resip::ACK || method == resip::PRACK;
+            logSdpOnce(h, msg, answer ? SdpEvent::LocalAnswer : SdpEvent::LocalOffer, *sdp);
+        } catch (...) { LOGI("SDP summary unavailable"); }
+    }
+    void onOfferRejected(resip::InviteSessionHandle h, const resip::SipMessage* msg) override {
+        auto* state = callForSession(h);
+        if (!state || !state->operation) return;
+        const auto operation = state->operation;
+        const int code = msg && msg->isResponse() ? msg->header(resip::h_StatusLine).statusCode() : 491;
+        state->operation = 0;
+        h->cancelOfferRetry();
+        if (state->recovering) { h->end(); return; }
+        modificationResult(*state, operation, code, state->committedDirection);
+    }
+    void onIllegalNegotiation(resip::InviteSessionHandle h, const resip::SipMessage&) override {
+        illegalNegotiation(h);
+    }
+    void onAckReceived(resip::InviteSessionHandle h, const resip::SipMessage& msg) override {
+        try { LOGI("F0 ACK handled cseq=%u", msg.header(resip::h_CSeq).sequence()); }
+        catch (...) { LOGI("F0 ACK diagnosticUnavailable=1"); }
+        auto* state = callForSession(h);
+        if (state && state->remoteAwaitingAck && state->remoteOperation) remoteCommitted(*state);
+    }
+    void onAckNotReceived(resip::InviteSessionHandle h) override {
+        if (!h.isValid() || h->isTerminated()) return;
+        auto* state = callForSession(h);
+        if (state) {
+            if (state->ended) return;
+            state->ackTimedOut = true;
+            state->remoteOperation = 0;
+            state->remoteAwaitingAck = false;
+            state->remoteAnswered = false;
+            state->remoteCommitDeferred = false;
+            state->answerDeferred = false;
+            state->connectedDeferred = false;
+        }
+        LOGI("ACK wait timed out status=408");
+        if (state && state->frozen) return;
+        resip::ParserContainer<resip::Token> reasons;
+        resip::Token reason("SIP");
+        reason.param(resip::p_cause) = 408;
+        reason.param(resip::p_text) = "ACK timeout";
+        reasons.push_back(reason);
+        h->end(reasons);
+    }
+    void onConnectedConfirmed(resip::InviteSessionHandle h, const resip::SipMessage& msg) override {
+        try { LOGI("F0 ACK handled cseq=%u", msg.header(resip::h_CSeq).sequence()); }
+        catch (...) { LOGI("F0 ACK diagnosticUnavailable=1"); }
+        auto* state = callForSession(h);
+        if (state && state->remoteAwaitingAck && state->remoteOperation) remoteCommitted(*state);
+    }
     void onInfo(resip::InviteSessionHandle, const resip::SipMessage&) override {}
     void onInfoSuccess(resip::InviteSessionHandle, const resip::SipMessage&) override {}
     void onInfoFailure(resip::InviteSessionHandle, const resip::SipMessage&) override {}
@@ -1813,8 +2710,8 @@ private:
         auto set = h->getAppDialogSet();
         if (!set.isValid()) return false;
         auto* call = dynamic_cast<OutgoingCallDialogSet*>(set.get());
-        return call && set == mOutgoing && !call->locallyEnded
-                && (!call->connected || (mActive.isValid() && mActive == h));
+        return call && !call->locallyEnded && !call->terminalReported
+                && (!call->connected || (call->winner.isValid() && call->winner == h));
     }
 
     bool shouldReportOutgoingTerminal(resip::InviteSessionHandle h) {
@@ -1823,8 +2720,27 @@ private:
         auto set = h->getAppDialogSet();
         if (!set.isValid()) return false;
         auto* call = dynamic_cast<OutgoingCallDialogSet*>(set.get());
-        return call && (!call->connected || (call->winner.isValid()
-                && call->winner.getId() == h.getId()));
+        if (!call || call->terminalReported || (call->connected && (!call->winner.isValid()
+                || call->winner.getId() != h.getId()))) return false;
+        call->terminalReported = true;
+        return true;
+    }
+
+    void illegalNegotiation(resip::InviteSessionHandle h, bool recoverable = false) {
+        auto* state = callForSession(h);
+        if (state && state->operation) {
+            const auto operation = state->operation;
+            if (recoverable && !state->recovering && h.isValid() && h->isReadyForOffer()) {
+                state->committedDirection = 0;
+                if (!state->cancelled) modificationRecovery(*state, operation, 488);
+                negotiatedDirection(*state);
+                recoverModification(*state);
+                return;
+            }
+            state->operation = 0;
+            if (!state->cancelled && !state->recovering) modificationResult(*state, operation, 488, state->committedDirection);
+        }
+        if (h.isValid()) h->end();
     }
     /* Active server-side sessions, keyed by Call-ID. Writen in
      * onNewSession(server), read by Java accept/reject/progress
@@ -1832,6 +2748,7 @@ private:
      * ends. */
     std::unordered_map<std::string,
             resip::ServerInviteSessionHandle> mServerByCallId;
+    std::unordered_set<unsigned long> mRejectedIncomingMappings;
     /* Call-ID + From of the most-recent INVITE for which
      * onOffer hasn't fired yet — used to correlate the deferred
      * SDP parsing in onOffer with the session identity captured
@@ -1908,15 +2825,15 @@ public:
 
     void onSuccess(resip::ClientPagerMessageHandle, const resip::SipMessage& msg) override {
         const int code = msg.header(resip::h_StatusLine).statusCode();
-        LOGI("SMS onSuccess: %d PAI=%s%s", code, paiHost(msg).c_str(), diagHeaders(msg).c_str());
+        LOGI("SMS onSuccess: %d PAI=%s%s", code, hamelinports::maskedLogValue(paiHost(msg)).c_str(), hamelinports::maskedLogValue(diagHeaders(msg)).c_str());
         upcall(gIds.smsSendSuccess, code, "");
     }
     void onFailure(resip::ClientPagerMessageHandle, const resip::SipMessage& msg,
                    std::unique_ptr<resip::Contents> contents) override {
         const int code = msg.header(resip::h_StatusLine).statusCode();
         const std::string r = msg.header(resip::h_StatusLine).reason().c_str();
-        LOGE("SMS onFailure: %d %s PAI=%s%s", code, r.c_str(), paiHost(msg).c_str(),
-             diagHeaders(msg).c_str());
+        LOGE("SMS onFailure: %d %s PAI=%s%s", code, hamelinports::maskedLogValue(r).c_str(), hamelinports::maskedLogValue(paiHost(msg)).c_str(),
+             hamelinports::maskedLogValue(diagHeaders(msg)).c_str());
         int rpMr = -1;
         if (contents) {
             const auto* octets = dynamic_cast<const resip::OctetContents*>(contents.get());
@@ -1956,7 +2873,7 @@ public:
                 bridgeLastMtCallId(mBridge) = msg.header(resip::h_CallId).value().c_str();
             }
             LOGI("MT PAI=%s Call-ID=%s",
-                 bridgeLastMtPai(mBridge).c_str(), bridgeLastMtCallId(mBridge).c_str());
+                 hamelinports::maskedLogValue(bridgeLastMtPai(mBridge)).c_str(), hamelinports::maskedLogValue(bridgeLastMtCallId(mBridge)).c_str());
         }
         {
             /* The SMSC's answer to our MO comes as a MESSAGE whose Call-ID ends ":sm-submit-report". */
@@ -1967,7 +2884,7 @@ public:
                     && callId.compare(callId.size() - kSubmitReport.size(), kSubmitReport.size(),
                                       kSubmitReport) == 0;
             LOGI("MT MESSAGE %s PAI=%s%s", submitReport ? "sm-submit-report" : "other",
-                 paiHost(msg).c_str(), diagHeaders(msg).c_str());
+                 hamelinports::maskedLogValue(paiHost(msg)).c_str(), hamelinports::maskedLogValue(diagHeaders(msg)).c_str());
         }
 
         const resip::Contents* body = msg.getContents();
@@ -1993,7 +2910,7 @@ public:
                         env->DeleteLocalRef(jArr);
                     }
                 }
-                if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+                if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
                 if (attached) gJvm->DetachCurrentThread();
             }
         }
@@ -2023,7 +2940,7 @@ private:
                 env->DeleteLocalRef(jr);
             }
         }
-        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
 };
@@ -2074,7 +2991,7 @@ public:
              * no-op. */
             static std::once_flag sLogInitOnce;
             std::call_once(sLogInitOnce, [this]() {
-                resip::Log::initialize(resip::Log::Cout,
+                resip::Log::initialize(resip::Log::OnlyExternal,
                                        resip::Log::Info,
                                        "HamelinPortsIms:resip",
                                        *mAndroidLogger);
@@ -2130,7 +3047,7 @@ public:
                     if (mProf) {
                         mProf->setDefaultFrom(resip::NameAddr(resip::Data(uri)));
                         LOGI("public identity set for outbound From: %s",
-                             maskUserPart(uri).c_str());
+                             hamelinports::maskedLogValue(uri).c_str());
                     }
                     if (mDum && !mSubscribeFired) {
                         resip::NameAddr target{resip::Data(uri)};
@@ -2162,11 +3079,11 @@ public:
                             mDum->send(sub);
                             mSubscribeFired = true;
                             LOGI("SUBSCRIBE reg fired for %s (portC-pinned)",
-                                 maskUserPart(uri).c_str());
+                                 hamelinports::maskedLogValue(uri).c_str());
                         }
                     }
                 } catch (const std::exception& e) {
-                    LOGE("onPublicIdentity exception: %s", e.what());
+                    LOGE("onPublicIdentity exception: %s", hamelinports::maskedLogValue(e.what()).c_str());
                 }
             };
 
@@ -2181,9 +3098,13 @@ public:
             mDumRun = true;
             mDumThread = std::thread([this]() {
                 while (mDumRun.load()) {
-                    try { mDum->process(100); }
+                    try {
+                        // Internal stack threads do not service application timers.
+                        mStack->processTimers();
+                        mDum->process(100);
+                    }
                     catch (const std::exception& e) {
-                        LOGE("DUM process threw: %s", e.what());
+                        LOGE("DUM process threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
                     } catch (...) {
                         LOGE("DUM process threw unknown");
                     }
@@ -2194,7 +3115,7 @@ public:
             LOGI("Bridge started (no transport)");
             return true;
         } catch (const std::exception& e) {
-            LOGE("Bridge::start threw: %s", e.what());
+            LOGE("Bridge::start threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             tearDown();
             return false;
         } catch (...) {
@@ -2257,15 +3178,17 @@ public:
             mTransports.push_back(tC->getKey());
             mPortCTransportKey = tC->getKey();
             LOGI("transport portC %s:%d key=%u (outgoing-bind)",
-                 localIp.c_str(), portC, tC->getKey());
+                 hamelinports::maskedLogValue(localIp).c_str(), portC, tC->getKey());
 
             resip::Transport* tS = mStack->addTransport(
                     resip::TCP, portS, ipv, resip::StunDisabled, ipIface);
             if (!tS) { LOGE("portS bind failed"); return false; }
             mTransports.push_back(tS->getKey());
             mUePortS = portS;
+            mDum->setDialogDiagnosticPorts(portS, portC);
+            mDum->setMissingToTagInterop(true);
             mLocalIpForCallId = localIp;
-            LOGI("transport portS %s:%d key=%u", localIp.c_str(), portS, tS->getKey());
+            LOGI("transport portS %s:%d key=%u", hamelinports::maskedLogValue(localIp).c_str(), portS, tS->getKey());
 
             /* IMS Via convention: sent-by host:port in Via and Contact
              * must be the UE's PortS (listen port), regardless of which
@@ -2278,11 +3201,11 @@ public:
                 std::string hp = std::string("sip:") + formatHostForUri(localIp) +
                                  ":" + std::to_string(portS);
                 mProf->setOverrideHostAndPort(resip::Uri(resip::Data(hp)));
-                LOGI("Via/Contact host:port overridden to %s", hp.c_str());
+                LOGI("Via/Contact host:port overridden to %s", hamelinports::maskedLogValue(hp).c_str());
             }
             return true;
         } catch (const std::exception& e) {
-            LOGE("addSipTransports threw: %s", e.what());
+            LOGE("addSipTransports threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("addSipTransports threw unknown");
@@ -2446,11 +3369,11 @@ public:
             mDum->send(reg);
 
             LOGI("startRegister submitted: impu=%s domain=%s pcscf=%s:%d",
-                 maskUserPart(impuUri).c_str(), domain.c_str(),
-                 pcscfHost.c_str(), pcscfCleartextPort);
+                 hamelinports::maskedLogValue(impuUri).c_str(), hamelinports::maskedLogValue(domain).c_str(),
+                 hamelinports::maskedLogValue(pcscfHost).c_str(), pcscfCleartextPort);
             return true;
         } catch (const std::exception& e) {
-            LOGE("startRegister threw: %s", e.what());
+            LOGE("startRegister threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("startRegister threw unknown");
@@ -2486,32 +3409,43 @@ public:
      *                   This is the magic that makes Telefonica's TAS route MO calls
      *                   correctly — see project_a51_volte_root_cause memory.
      *  @param sdpOffer  SDP body (as a string) Java already built. */
-    bool startCall(const std::string& targetUri, const std::string& sdpOffer) {
-        auto listener = snapshotCallListener(this);
+    bool startCall(const std::string& targetUri, const std::string& sdpOffer,
+                   int64_t token = 0, std::shared_ptr<ListenerSlot> listener = nullptr) {
+        if (!listener) listener = snapshotCallListener(this);
         if (!listener) return false;
         std::lock_guard<std::mutex> g(mMu);
         if (!mStarted || !mDumRun || !mDum || !mProf) return false;
+        if (token) {
+            pruneSessionListeners();
+            if (mSessionListeners.count(token) && !mSessionListeners[token].expired()) return false;
+            mSessionListeners[token] = listener;
+        }
         const OutgoingCallConfig config{mPcscfHostForSends, mPortCTransportKey,
                 mAkaCache.pcscfPortS, std::make_shared<resip::MasterProfile>(*mProf)};
-        mDum->post(new CallControlCommand([this, targetUri, sdpOffer, listener, config] {
-            if (!startCallOnDum(targetUri, sdpOffer, listener, config)) mInviteHandler.callSetupFailed(*listener);
+        mDum->post(new CallControlCommand([this, targetUri, sdpOffer, listener, config, token] {
+            if (token && mInviteHandler.callForToken(token)) {
+                mInviteHandler.callSetupFailed(*listener);
+                return;
+            }
+            if (!startCallOnDum(targetUri, sdpOffer, listener, config, token)) mInviteHandler.outgoingSetupFailed(token, *listener);
         }));
         return true;
     }
 
     bool startCallOnDum(const std::string& targetUri, const std::string& sdpOffer,
                         const std::shared_ptr<ListenerSlot>& listener,
-                        const OutgoingCallConfig& config) {
+                        const OutgoingCallConfig& config, int64_t token = 0) {
         if (!mStarted || !mDum) {
             LOGE("startCall: bridge not started");
             return false;
         }
         try {
+            if (token && mInviteHandler.callForToken(token)) return false;
             resip::NameAddr target{resip::Data(targetUri)};
             resip::HeaderFieldValue hfv(sdpOffer.data(), sdpOffer.size());
             resip::Mime sdpMime("application", "sdp");
             resip::SdpContents sdp(hfv, sdpMime);
-            auto* dialogSet = new OutgoingCallDialogSet(*mDum, listener);
+            auto* dialogSet = new OutgoingCallDialogSet(*mDum, listener, token);
             std::shared_ptr<resip::SipMessage> inv;
             try {
                 inv = mDum->makeInviteSession(target, config.profile, &sdp, dialogSet);
@@ -2537,10 +3471,11 @@ public:
             }
 
             mDum->send(inv);
+            mInviteHandler.logInitialOffer(sdp);
             LOGI("INVITE submitted: sdp=%u bytes", (unsigned)sdpOffer.size());
             return true;
         } catch (const std::exception& e) {
-            LOGE("startCall threw: %s", e.what());
+            LOGE("startCall failed");
             return false;
         } catch (...) {
             LOGE("startCall threw unknown");
@@ -2627,11 +3562,11 @@ public:
             msg->page(std::move(contents));
             LOGI("MESSAGE submitted: target=%s body=%u bytes "
                  "(portC-pinned=%s)",
-                 targetUri.c_str(), (unsigned)body.size(),
+                 hamelinports::maskedLogValue(targetUri).c_str(), (unsigned)body.size(),
                  (mPortCTransportKey != 0) ? "yes" : "no");
             return true;
         } catch (const std::exception& e) {
-            LOGE("sendSms threw: %s", e.what());
+            LOGE("sendSms threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("sendSms threw unknown");
@@ -2645,14 +3580,83 @@ public:
         postCallControl([this] { mInviteHandler.endOutgoing(); });
     }
 
+    bool bindIncoming(int64_t token, const std::string& callId,
+                      std::shared_ptr<ListenerSlot> listener) {
+        if (!listener || token <= 0) return false;
+        std::lock_guard<std::mutex> guard(mMu);
+        if (!mStarted || !mDumRun || !mDum) return false;
+        pruneSessionListeners();
+        if (mSessionListeners.count(token) && !mSessionListeners[token].expired()) return false;
+        mSessionListeners[token] = listener;
+        mDum->post(new CallControlCommand([this, token, callId, listener] {
+            if (!mInviteHandler.bindIncoming(token, callId, listener)) mInviteHandler.callSetupFailed(*listener);
+        }));
+        return true;
+    }
+
+    bool endSession(int64_t token) {
+        return postCallControl([this, token] { mInviteHandler.endSession(token); });
+    }
+
+    bool detachSession(int64_t token) {
+        return postCallControl([this, token] { mInviteHandler.detachSession(token); });
+    }
+
+    bool freezeSession(int64_t token, int64_t generation, bool frozen) {
+        std::shared_ptr<ListenerSlot> listener;
+        {
+            std::lock_guard<std::mutex> guard(mMu);
+            const auto found = mSessionListeners.find(token);
+            if (found == mSessionListeners.end() || !(listener = found->second.lock())) return false;
+        }
+        return postCallControl([this, token, generation, frozen, listener] {
+            if (!mInviteHandler.freezeSession(token, generation, frozen) && frozen) mInviteHandler.sessionFrozen(*listener, generation);
+        });
+    }
+
+    bool modifySession(int64_t token, int64_t operation, const std::string& offer) {
+        std::shared_ptr<ListenerSlot> listener;
+        {
+            std::lock_guard<std::mutex> guard(mMu);
+            const auto found = mSessionListeners.find(token);
+            if (found == mSessionListeners.end() || !(listener = found->second.lock())) return false;
+        }
+        return postCallControl([this, token, operation, offer, listener] {
+            if (!mInviteHandler.modifySession(token, operation, offer)) {
+                HamelinPortsInviteHandler::CallState missing;
+                missing.listener = listener;
+                mInviteHandler.modificationResult(missing, operation, 481, 0);
+            }
+        });
+    }
+
+    bool answerSession(int64_t token, int64_t operation, const std::string& answer) {
+        return postCallControl([this, token, operation, answer] {
+            mInviteHandler.answerSession(token, operation, answer);
+        });
+    }
+
+    bool rejectSessionOffer(int64_t token, int64_t operation, int status) {
+        if (status != 488 && status != 491) return false;
+        return postCallControl([this, token, operation, status] {
+            mInviteHandler.rejectSessionOffer(token, operation, status);
+        });
+    }
+
+    bool cancelModification(int64_t token, int64_t operation) {
+        return postCallControl([this, token, operation] { mInviteHandler.cancelModification(token, operation); });
+    }
+
     /** Respond 200 OK with {@code sdpAnswer} to an incoming re-INVITE
      *  that arrived via {@link #onOffer}. The session must be in
      *  {@code ReceivedReinvite} state — reSIProcate transitions back
      *  to Connected once we call provideAnswer. No acceptOffer needed
      *  for InviteSession; provideAnswer sends the 200 OK directly. */
     bool provideReinviteAnswer(const std::string& sdpAnswer) {
-        std::lock_guard<std::mutex> g(mMu);
-        if (!mStarted || !mDum) return false;
+        return postCallControl([this, sdpAnswer] { provideReinviteAnswerOnDum(sdpAnswer); });
+    }
+
+    bool provideReinviteAnswerOnDum(const std::string& sdpAnswer) {
         try {
             auto h = mInviteHandler.takeActive();
             if (!h.isValid()) {
@@ -2667,7 +3671,7 @@ public:
             h->provideAnswer(sdp);
             return true;
         } catch (const std::exception& e) {
-            LOGE("provideReinviteAnswer threw: %s", e.what());
+            LOGE("provideReinviteAnswer threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("provideReinviteAnswer threw unknown");
@@ -2684,8 +3688,10 @@ public:
      *  audio and video m-lines (C.2 work), so all we need here is
      *  the trigger. */
     bool reinvite(const std::string& sdpOffer) {
-        std::lock_guard<std::mutex> g(mMu);
-        if (!mStarted || !mDum) return false;
+        return postCallControl([this, sdpOffer] { reinviteOnDum(sdpOffer); });
+    }
+
+    bool reinviteOnDum(const std::string& sdpOffer) {
         try {
             auto h = mInviteHandler.takeActive();
             if (!h.isValid()) {
@@ -2700,7 +3706,7 @@ public:
             h->provideOffer(sdp);
             return true;
         } catch (const std::exception& e) {
-            LOGE("reinvite threw: %s", e.what());
+            LOGE("reinvite threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("reinvite threw unknown");
@@ -2726,15 +3732,13 @@ public:
             auto h = mInviteHandler.takeServer(callId);
             if (h.isValid()) {
                 h->end();
-                LOGI("endCallByCallId: end() invoked for Call-ID=%s",
-                     callId.c_str());
+                LOGI("endCallByCallId: end queued");
                 return true;
             }
-            LOGW("endCallByCallId: no server session for Call-ID=%s",
-                 callId.c_str());
+            LOGW("endCallByCallId: no server session");
             return false;
         } catch (const std::exception& e) {
-            LOGE("endCallByCallId threw: %s", e.what());
+            LOGE("endCallByCallId threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) { return false; }
     }
@@ -2757,8 +3761,7 @@ public:
         try {
             auto h = mInviteHandler.takeServer(callId);
             if (!h.isValid()) {
-                LOGE("progressRinging: no server session for Call-ID=%s",
-                     callId.c_str());
+                LOGE("progressRinging: no server session");
                 return false;
             }
             /* provisional(180, false) = 180 Ringing with no SDP body.
@@ -2766,11 +3769,10 @@ public:
              * when the incoming INVITE required 100rel, and waits
              * for PRACK before sending 200. */
             h->provisional(180, /*earlyFlag=*/false);
-            LOGI("progressRinging: 180 Ringing queued for Call-ID=%s",
-                 callId.c_str());
+            LOGI("progressRinging: 180 Ringing queued");
             return true;
         } catch (const std::exception& e) {
-            LOGE("progressRinging threw: %s", e.what());
+            LOGE("progressRinging threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             return false;
@@ -2786,10 +3788,8 @@ public:
      *  back on the handler). */
     bool acceptIncomingCall(const std::string& callId,
                             const std::string& sdpAnswer) {
-        auto listener = snapshotCallListener(this);
-        if (!listener) return false;
-        return postCallControl([this, callId, sdpAnswer, listener] {
-            if (!acceptIncomingCallOnDum(callId, sdpAnswer)) mInviteHandler.callSetupFailed(*listener);
+        return postCallControl([this, callId, sdpAnswer] {
+            if (!acceptIncomingCallOnDum(callId, sdpAnswer)) mInviteHandler.incomingSetupFailed(callId);
         });
     }
 
@@ -2799,20 +3799,32 @@ public:
         try {
             auto h = mInviteHandler.takeServer(callId);
             if (!h.isValid()) {
-                LOGE("acceptIncomingCall: no server session for Call-ID=%s",
-                     callId.c_str());
+                LOGE("acceptIncomingCall: no server session");
                 return false;
             }
             resip::HeaderFieldValue hfv(sdpAnswer.data(), sdpAnswer.size());
             resip::Mime sdpMime("application", "sdp");
             resip::SdpContents ans(hfv, sdpMime);
+            HamelinPortsInviteHandler::constrainVideoAnswer(ans, h->getSessionHandle());
+            auto* state = mInviteHandler.callForSession(h->getSessionHandle());
+            if (state) {
+                state->localDirection = HamelinPortsInviteHandler::audioDirection(ans);
+                state->committedDirection = HamelinPortsInviteHandler::intersectDirection(
+                        state->localDirection, state->remoteDirection);
+                if (state->localDirection < 0 || state->remoteDirection < 0) { h->reject(488); return false; }
+                for (auto& media : ans.session().media()) {
+                    if (media.name() != "audio") continue;
+                    for (const auto& name : {"sendrecv", "sendonly", "recvonly", "inactive"}) media.clearAttribute(name);
+                    const int direction = state->committedDirection;
+                    media.addAttribute(direction == 3 ? "sendrecv" : direction == 1 ? "sendonly" : direction == 2 ? "recvonly" : "inactive");
+                }
+            }
             h->provideAnswer(ans);
             h->accept(200);
-            LOGI("acceptIncomingCall: 200 OK queued for Call-ID=%s sdp=%u bytes",
-                 callId.c_str(), (unsigned)sdpAnswer.size());
+            LOGI("acceptIncomingCall: 200 OK queued sdp=%u bytes", (unsigned)sdpAnswer.size());
             return true;
         } catch (const std::exception& e) {
-            LOGE("acceptIncomingCall threw: %s", e.what());
+            LOGE("acceptIncomingCall threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             return false;
@@ -2835,16 +3847,14 @@ public:
         try {
             auto h = mInviteHandler.takeServer(callId);
             if (!h.isValid()) {
-                LOGE("rejectIncomingCall: no server session for Call-ID=%s",
-                     callId.c_str());
+                LOGE("rejectIncomingCall: no server session");
                 return false;
             }
             h->reject(sipCode);
-            LOGI("rejectIncomingCall: %d queued for Call-ID=%s",
-                 sipCode, callId.c_str());
+            LOGI("rejectIncomingCall: %d queued", sipCode);
             return true;
         } catch (const std::exception& e) {
-            LOGE("rejectIncomingCall threw: %s", e.what());
+            LOGE("rejectIncomingCall threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             return false;
@@ -2858,6 +3868,12 @@ public:
     }
 
 private:
+    void pruneSessionListeners() {
+        for (auto it = mSessionListeners.begin(); it != mSessionListeners.end();) {
+            if (it->second.expired()) it = mSessionListeners.erase(it); else ++it;
+        }
+    }
+
     bool postCallControl(std::function<void()> action) {
         std::lock_guard<std::mutex> g(mMu);
         if (!mStarted || !mDumRun || !mDum) return false;
@@ -2892,8 +3908,11 @@ private:
          * crashes (SIGSEGV observed 2026-04-24 during SRVCC testing
          * when LTE dropped and the user hit hangup ~100 s later). */
         mInviteHandler.clearActive();
+        mSessionListeners.clear();
         mRegHandle = resip::ClientRegistrationHandle::NotValid();
         mRegHandleValid = false;
+        // A fresh DUM owns no reg-event dialog, even when this Bridge is reused.
+        mSubscribeFired = false;
         mTransports.clear();
         mImsDecorator.reset();
         mRegisterSecurityClient.reset();
@@ -2907,11 +3926,12 @@ private:
     }
 
     mutable std::mutex mMu;
+    std::unordered_map<int64_t, std::weak_ptr<ListenerSlot>> mSessionListeners;
     std::atomic<bool>  mStarted{false};
     std::atomic<bool>  mDumRun{false};
     std::thread        mDumThread;
 
-    std::unique_ptr<resip::AndroidLogger>      mAndroidLogger{std::make_unique<resip::AndroidLogger>()};
+    std::unique_ptr<hamelinports::PrivateSipLogger> mAndroidLogger{std::make_unique<hamelinports::PrivateSipLogger>()};
     std::unique_ptr<resip::SipStack>           mStack;
     std::unique_ptr<resip::DialogUsageManager> mDum;
     std::shared_ptr<resip::MasterProfile>      mProf;
@@ -2983,7 +4003,7 @@ public:
             mDum->post(new RegistrationRefreshCommand(mRegHandle, &mRegHandler));
             return true;
         } catch (const std::exception& e) {
-            LOGE("refreshRegister threw: %s", e.what());
+            LOGE("refreshRegister threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
             return false;
         } catch (...) {
             LOGE("refreshRegister threw unknown");
@@ -3003,7 +4023,7 @@ public:
             }
         }
         if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
+            LOGE("JNI callback failed");
             env->ExceptionClear();
         }
         if (attached) gJvm->DetachCurrentThread();
@@ -3157,6 +4177,91 @@ Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeSetIwlanNodeIdForPani(
     BRIDGE_OR_VOID();
     try { b->setIwlanNodeIdForPani(jstrUtf(env, jVal)); }
     catch (...) {}
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeStartCallForSession(
+        JNIEnv* env, jclass, jint slotId, jlong token, jstring target, jstring sdp, jobject listener)
+{
+    BRIDGE_OR(JNI_FALSE);
+    if (token <= 0 || !target || !sdp || !listener) return JNI_FALSE;
+    try {
+        return b->startCall(jstrUtf(env, target), jstrUtf(env, sdp), token,
+                retainCallListener(env, listener)) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeBindIncomingCall(
+        JNIEnv* env, jclass, jint slotId, jlong token, jstring callId, jobject listener)
+{
+    BRIDGE_OR(JNI_FALSE);
+    if (token <= 0 || !callId || !listener) return JNI_FALSE;
+    try { return b->bindIncoming(token, jstrUtf(env, callId), retainCallListener(env, listener)) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeEndSession(
+        JNIEnv*, jclass, jint slotId, jlong token)
+{
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->endSession(token) ? JNI_TRUE : JNI_FALSE; } catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeDetachSession(
+        JNIEnv*, jclass, jint slotId, jlong token)
+{
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->detachSession(token) ? JNI_TRUE : JNI_FALSE; } catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeFreezeSession(
+        JNIEnv*, jclass, jint slotId, jlong token, jlong generation, jboolean frozen)
+{
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->freezeSession(token, generation, frozen == JNI_TRUE) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeModifySession(
+        JNIEnv* env, jclass, jint slotId, jlong token, jlong operation, jstring sdp)
+{
+    BRIDGE_OR(JNI_FALSE);
+    if (!sdp || operation <= 0) return JNI_FALSE;
+    try { return b->modifySession(token, operation, jstrUtf(env, sdp)) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeAnswerSession(
+        JNIEnv* env, jclass, jint slotId, jlong token, jlong operation, jstring sdp)
+{
+    BRIDGE_OR(JNI_FALSE);
+    if (!sdp) return JNI_FALSE;
+    try { return b->answerSession(token, operation, jstrUtf(env, sdp)) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeRejectSessionOffer(
+        JNIEnv*, jclass, jint slotId, jlong token, jlong operation, jint status)
+{
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->rejectSessionOffer(token, operation, status) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeCancelModification(
+        JNIEnv*, jclass, jint slotId, jlong token, jlong operation)
+{
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->cancelModification(token, operation) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

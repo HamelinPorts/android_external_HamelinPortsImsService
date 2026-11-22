@@ -23,7 +23,7 @@ public interface IncomingCallListener {
     void onIncomingInvite(String callId, String fromUri,
                           String remoteIp, int remotePort, int rtcpPort,
                           int payloadType, int clockRate,
-                          String codecName, String fmtp);
+                          String codecName, String fmtp, byte[] originalOffer);
 
     /** Companion to {@link #onIncomingInvite}, fires once per incoming
      *  INVITE whose SDP offer included an {@code m=video} block with

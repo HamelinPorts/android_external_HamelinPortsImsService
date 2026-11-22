@@ -265,7 +265,7 @@ struct Expected {
 const char* kStr = "Ljava/lang/String;";
 const std::string kAnswer = std::string("(") + kStr + "IIII" + kStr + kStr + ")V";
 const std::string kReinvite = std::string("(") + kStr + "IIII" + kStr + kStr + kStr + "IIII" + kStr + kStr + ")V";
-const std::string kInvite = std::string("(") + kStr + kStr + kStr + "IIII" + kStr + kStr + ")V";
+const std::string kInvite = std::string("(") + kStr + kStr + kStr + "IIII" + kStr + kStr + "[B)V";
 const std::string kInviteVideo = std::string("(") + kStr + kStr + "IIII" + kStr + kStr + ")V";
 const Expected kExpected[] = {
     {"org/hamelinports/ims/sip/CallSessionListener", "onProvisional", "(ILjava/lang/String;)V", &ListenerMethodIds::callProvisional},
@@ -274,6 +274,13 @@ const Expected kExpected[] = {
     {"org/hamelinports/ims/sip/CallSessionListener", "onFailure", "(ILjava/lang/String;)V", &ListenerMethodIds::callFailure},
     {"org/hamelinports/ims/sip/CallSessionListener", "onAnswer", kAnswer.c_str(), &ListenerMethodIds::callAnswer},
     {"org/hamelinports/ims/sip/CallSessionListener", "onAnswerVideo", kAnswer.c_str(), &ListenerMethodIds::callAnswerVideo},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onModificationResult", "(JII)V", &ListenerMethodIds::callModificationResult},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onModificationRecovery", "(JI)V", &ListenerMethodIds::callModificationRecovery},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onRemoteOffer", "(J[B)V", &ListenerMethodIds::callRemoteOffer},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onRemoteCommitted", "(JI)V", &ListenerMethodIds::callRemoteCommitted},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onNegotiatedDirection", "(I)V", &ListenerMethodIds::callNegotiatedDirection},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onNegotiatedVideoDirection", "(I)V", &ListenerMethodIds::callNegotiatedVideoDirection},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onSessionFrozen", "(J)V", &ListenerMethodIds::callSessionFrozen},
     {"org/hamelinports/ims/sip/CallSessionListener", "onRemoteReinvite", kReinvite.c_str(), &ListenerMethodIds::callRemoteReinvite},
     {"org/hamelinports/ims/sip/IncomingCallListener", "onIncomingInvite", kInvite.c_str(), &ListenerMethodIds::incomingInvite},
     {"org/hamelinports/ims/sip/IncomingCallListener", "onIncomingInviteVideo", kInviteVideo.c_str(), &ListenerMethodIds::incomingInviteVideo},

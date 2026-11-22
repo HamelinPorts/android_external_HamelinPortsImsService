@@ -10,6 +10,13 @@ package org.hamelinports.ims.sip;
  * post to the framework thread before touching listener state.
  */
 public interface CallSessionListener {
+    default void onModificationResult(long operation, int sipCode, int direction) {}
+    default void onModificationRecovery(long operation, int sipCode) {}
+    default void onRemoteOffer(long operation, byte[] sdp) {}
+    default void onRemoteCommitted(long operation, int direction) {}
+    default void onNegotiatedDirection(int direction) {}
+    default void onNegotiatedVideoDirection(int direction) {}
+    default void onSessionFrozen(long generation) {}
     /** A 1xx response arrived (180 Ringing, 183 Session Progress…). */
     void onProvisional(int statusCode, String reason);
     /** Remote SDP received (usually in 18x or 200). Carries the

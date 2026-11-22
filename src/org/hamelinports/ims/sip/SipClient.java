@@ -6,6 +6,7 @@ import android.telephony.TelephonyManager;
 import android.util.Log;
 
 import org.hamelinports.ims.reg.SlotActivation;
+import org.hamelinports.ims.LogPrivacy;
 
 /**
  * Minimal SIP REGISTER client. Phase 1: plain TCP to the P-CSCF, single
@@ -74,7 +75,8 @@ public final class SipClient {
         String imsi = stm.getSubscriberId();
         String mccMnc = stm.getSimOperator();
         if (imsi == null || mccMnc == null || mccMnc.isEmpty()) {
-            Log.e(TAG, "sim not ready: imsi=" + (imsi != null) + " mccMnc=" + mccMnc);
+            Log.e(TAG, "sim not ready: subscriberPresent=" + (imsi != null)
+                    + " operator=" + LogPrivacy.mask(mccMnc));
             return new CredentialResult(SlotActivation.CredentialStatus.SIM_NOT_READY, null);
         }
         Credentials c = new Credentials();
@@ -92,18 +94,14 @@ public final class SipClient {
                 // the brackets here.
                 c.imeiUrn = "<urn:gsma:imei:" + imei.substring(0, 8) + "-"
                         + imei.substring(8, 14) + "-" + imei.charAt(14) + ">";
-                Log.i(TAG, "instance id from IMEI " + redact(imei));
+                Log.i(TAG, "device instance=" + LogPrivacy.mask(imei));
             }
         } catch (Exception e) {
-            Log.w(TAG, "couldn't get IMEI", e);
+            Log.w(TAG, "couldn't get device instance");
         }
-        Log.i(TAG, "creds imsi=" + redact(imsi) + " mccMnc=" + mccMnc + " domain=" + c.domain);
+        Log.i(TAG, "credentials subscriber=" + LogPrivacy.mask(imsi)
+                + " operator=" + LogPrivacy.mask(mccMnc) + " domain=" + LogPrivacy.mask(c.domain));
         return new CredentialResult(SlotActivation.CredentialStatus.READY, c);
-    }
-
-    private static String redact(String s) {
-        if (s == null || s.length() < 6) return "***";
-        return s.substring(0, 3) + "***" + s.substring(s.length() - 2);
     }
 
     public static class Credentials {
@@ -207,7 +205,7 @@ public final class SipClient {
             }
             return bssid.replace(":", "").toUpperCase();
         } catch (Exception e) {
-            Log.w(TAG, "getWifiBssidForPani failed: " + e);
+            Log.w(TAG, "getWifiBssidForPani failed: " + LogPrivacy.mask(String.valueOf(e)));
             return null;
         }
     }
@@ -234,7 +232,7 @@ public final class SipClient {
                 return String.format("%s%s%04x%07x", mcc, mnc, tac, ci);
             }
         } catch (Exception e) {
-            Log.w(TAG, "getCellIdForPani failed: " + e);
+            Log.w(TAG, "getCellIdForPani failed: " + LogPrivacy.mask(String.valueOf(e)));
         }
         return null;
     }

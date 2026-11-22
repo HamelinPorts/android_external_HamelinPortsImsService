@@ -102,6 +102,24 @@ final class CarrierConfigInjector {
         return sInstance;
     }
 
+    /** Read the effective subscription value; an explicit carrier restriction wins. */
+    static boolean isHoldAllowed(Context context, int slotId) {
+        SubscriptionManager sm = context.getSystemService(SubscriptionManager.class);
+        CarrierConfigManager ccm = context.getSystemService(CarrierConfigManager.class);
+        if (sm == null || ccm == null) return false;
+        try {
+            SubscriptionInfo sub = sm.getActiveSubscriptionInfoForSimSlotIndex(slotId);
+            if (sub == null) return false;
+            PersistableBundle config = ccm.getConfigForSubId(sub.getSubscriptionId(),
+                    CarrierConfigManager.KEY_ALLOW_HOLD_IN_IMS_CALL_BOOL);
+            return config != null && config.getBoolean(
+                    CarrierConfigManager.KEY_ALLOW_HOLD_IN_IMS_CALL_BOOL, false);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "hold carrier config unavailable");
+            return false;
+        }
+    }
+
     private CarrierConfigInjector(Context ctx) {
         mContext = ctx.getApplicationContext();
         mSm = ctx.getSystemService(SubscriptionManager.class);
@@ -175,7 +193,7 @@ final class CarrierConfigInjector {
                  * (toggle hidden) are not, so a slight bias toward
                  * "show the toggle when uncertain" is correct. */
                 merged.putBoolean("carrier_wfc_ims_available_bool", true);
-                Log.i(TAG, "ePDG FQDN resolves for mccmnc=" + mccmnc
+                Log.i(TAG, "ePDG FQDN resolves for mccmnc=" + LogPrivacy.mask(mccmnc)
                         + " — auto-enabling WFC availability");
             }
 
@@ -191,10 +209,10 @@ final class CarrierConfigInjector {
                 mCcm.overrideConfig(subId, merged, /*persistent=*/ true);
                 mLedger.recordPush(subId, mccmnc, digest, simLoaded);
                 Log.i(TAG, "pushed " + merged.size() + " override(s) subId=" + subId
-                        + " mccmnc=" + mccmnc
+                        + " mccmnc=" + LogPrivacy.mask(mccmnc)
                         + (mLedger.repush() ? " simLoaded=" + simLoaded : ""));
             } catch (Exception e) {
-                Log.w(TAG, "overrideConfig failed subId=" + subId + " mccmnc=" + mccmnc, e);
+                Log.w(TAG, "overrideConfig failed subId=" + subId + " mccmnc=" + LogPrivacy.mask(mccmnc) + ": " + LogPrivacy.mask(String.valueOf(e)));
             }
         }
     }
@@ -212,7 +230,7 @@ final class CarrierConfigInjector {
                     IwlanFallbackPolicy.KEY_UNREGISTRATION_RULES,
                     IwlanFallbackPolicy.KEY_INITIAL_CONNECTION_FAILURE_RULES);
         } catch (RuntimeException e) {
-            Log.w(TAG, "carrier config unreadable subId=" + subId + ": " + e);
+            Log.w(TAG, "carrier config unreadable subId=" + subId + ": " + LogPrivacy.mask(String.valueOf(e)));
             return;
         }
         Map<String, String[]> clear = mIwlanFallback.overrides(
@@ -245,7 +263,7 @@ final class CarrierConfigInjector {
             }
             return HexFormat.of().formatHex(md.digest());
         } catch (IOException | NoSuchAlgorithmException e) {
-            Log.w(TAG, "override digest failed: " + e);
+            Log.w(TAG, "override digest failed: " + LogPrivacy.mask(String.valueOf(e)));
             return "";
         }
     }
@@ -376,13 +394,13 @@ final class CarrierConfigInjector {
         try {
             InetAddress[] addrs = InetAddress.getAllByName(fqdn);
             int n = (addrs == null) ? 0 : addrs.length;
-            Log.i(TAG, "probeEpdgFqdn " + fqdn + " -> " + n + " addr(s)");
+            Log.i(TAG, "probeEpdgFqdn " + LogPrivacy.mask(fqdn) + " -> " + n + " addr(s)");
             return n > 0;
         } catch (UnknownHostException e) {
-            Log.i(TAG, "probeEpdgFqdn " + fqdn + " -> NXDOMAIN");
+            Log.i(TAG, "probeEpdgFqdn " + LogPrivacy.mask(fqdn) + " -> NXDOMAIN");
             return false;
         } catch (Exception e) {
-            Log.w(TAG, "probeEpdgFqdn " + fqdn + " unexpected: " + e);
+            Log.w(TAG, "probeEpdgFqdn " + LogPrivacy.mask(fqdn) + " unexpected: " + LogPrivacy.mask(String.valueOf(e)));
             return false;
         }
     }
@@ -404,7 +422,7 @@ final class CarrierConfigInjector {
         } catch (IOException ioe) {
             return null;
         } catch (XmlPullParserException xpe) {
-            Log.w(TAG, "parse error for " + name, xpe);
+            Log.w(TAG, "parse error for " + name + ": " + LogPrivacy.mask(String.valueOf(xpe)));
             return null;
         }
     }
