@@ -78,6 +78,18 @@ cc_test_host {
     },
 }
 
+// Host test of the Security-Server mechanism choice (jni/sec_agree.h):
+//   atest --host HamelinPortsImsSecAgreeTest
+cc_test_host {
+    name: "HamelinPortsImsSecAgreeTest",
+    srcs: ["tests/host/native/sec_agree_test.cpp"],
+    local_include_dirs: ["jni"],
+    gtest: false,
+    test_options: {
+        unit_test: true,
+    },
+}
+
 // Host test that the SIP diagnostic log lines carry no phone number, IMSI,
 // user part or UE address:
 //   atest --host HamelinPortsImsLogRedactTest

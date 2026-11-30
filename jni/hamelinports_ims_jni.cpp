@@ -13,8 +13,9 @@
  *     value. Decorator adds sec-agree headers + Security-Client
  *     (UE's SPIs/ports/algorithms offer).
  *   - 401 lands → HamelinPortsImsAuthManager::handle:
- *       a) parses Security-Server (P-CSCF's chosen SPIs/ports/alg) +
- *          base64-decodes the AKA challenge nonce → RAND, AUTN
+ *       a) picks the Security-Server mechanism for the SAs (highest q
+ *          among the offered algorithms that carry SPIs and ports, see
+ *          sec_agree.h) + base64-decodes the AKA nonce → RAND, AUTN
  *       b) JNI-upcalls AkaProvider.onAuthChallenge(...) — Java runs
  *          USIM AKA via TelephonyManager.getIccAuthentication AND
  *          installs the four kernel xfrm SAs via EspRoutingFix
@@ -46,6 +47,7 @@
 #include <vector>
 
 #include "call_listener_slot.h"
+#include "sec_agree.h"
 #include "sip_log_redact.h"
 #include "sip_socket_discard.h"
 #include "sip_socket_guard.h"
@@ -236,7 +238,9 @@ hamelinports::ListenerMethodIds gIds;
  * later requests (Security-Verify on INVITE/MESSAGE etc.). */
 struct AkaCache {
     resip::Data res;
-    resip::Data securityVerifyValue;  /* pre-formatted for Security-Verify */
+    /* The 401's Security-Server mechanisms as received; Security-Verify
+     * mirrors them (TS 24.229 §5.1.1.5.1, RFC 3329 §2.3.1). */
+    std::vector<resip::Token> securityVerify;
     int         pcscfPortS = 0;       /* P-CSCF's port-s, for Route on REGISTER 2 */
 };
 
@@ -483,14 +487,10 @@ public:
         /* Security-Verify on every IPsec-protected outbound request
          * EXCEPT REGISTER (the auth manager owns Security-Verify on
          * REGISTER 2 — it must match the request's Authorization). */
-        if (isRequest &&
-            msg.method() != resip::REGISTER &&
-            !mAkaCache.securityVerifyValue.empty()) {
-            resip::Token t;
-            resip::ParseBuffer pb(mAkaCache.securityVerifyValue.data(),
-                                  mAkaCache.securityVerifyValue.size());
-            t.parse(pb);
-            msg.header(resip::h_SecurityVerifies).push_back(t);
+        if (isRequest && msg.method() != resip::REGISTER) {
+            for (const resip::Token& mechanism : mAkaCache.securityVerify) {
+                msg.header(resip::h_SecurityVerifies).push_back(mechanism);
+            }
         }
 
         /* P-Access-Network-Info per TS 24.229. MMTel TAS uses this
@@ -583,10 +583,11 @@ class HamelinPortsImsAuthManager : public resip::ClientAuthManager {
 public:
     HamelinPortsImsAuthManager(Bridge* bridge,
                           AkaCache& cache,
+                          std::shared_ptr<RegisterSecurityClient> securityClient,
                           const std::string& pcscfHost,
                           unsigned int portCTransportKey)
-        : mBridge(bridge), mCache(cache), mPcscfHost(pcscfHost),
-          mPortCTransportKey(portCTransportKey) {}
+        : mBridge(bridge), mCache(cache), mSecurityClient(std::move(securityClient)),
+          mPcscfHost(pcscfHost), mPortCTransportKey(portCTransportKey) {}
 
     bool handle(resip::UserProfile& userProfile,
                 resip::SipMessage&  origRequest,
@@ -649,29 +650,42 @@ private:
         }
         /* TS 33.203: nonce = base64(RAND || AUTN || serverdata) */
 
-        /* Pull Security-Server params so Java can install xfrm SAs. */
-        long serverSpiC = 0, serverSpiS = 0;
-        int  serverPortC = 0, serverPortS = 0;
-        std::string alg;
-        if (response.exists(resip::h_SecurityServers) &&
-            !response.header(resip::h_SecurityServers).empty()) {
-            const auto& sec = response.header(resip::h_SecurityServers).front();
-            const resip::ExtensionParameter pAlg("alg");
-            const resip::ExtensionParameter pSpiC("spi-c");
-            const resip::ExtensionParameter pSpiS("spi-s");
-            const resip::ExtensionParameter pPortC("port-c");
-            const resip::ExtensionParameter pPortS("port-s");
-            if (sec.exists(pAlg))   alg = sec.param(pAlg).c_str();
-            if (sec.exists(pSpiC))  serverSpiC = std::stol(sec.param(pSpiC).c_str());
-            if (sec.exists(pSpiS))  serverSpiS = std::stol(sec.param(pSpiS).c_str());
-            if (sec.exists(pPortC)) serverPortC = std::stoi(sec.param(pPortC).c_str());
-            if (sec.exists(pPortS)) serverPortS = std::stoi(sec.param(pPortS).c_str());
-        } else {
+        /* The SAs use one Security-Server mechanism: the most preferred
+         * one that matches our offer and carries SPIs and ports. */
+        if (!response.exists(resip::h_SecurityServers) ||
+            response.header(resip::h_SecurityServers).empty()) {
             LOGE("AKA: 401 missing Security-Server");
             return false;
         }
-        LOGI("Security-Server: alg=%s spi-c=%ld spi-s=%ld port-c=%d port-s=%d",
-             alg.c_str(), serverSpiC, serverSpiS, serverPortC, serverPortS);
+        const auto& securityServers = response.header(resip::h_SecurityServers);
+        std::vector<std::string> serverMechanisms;
+        for (const resip::Token& mechanism : securityServers) {
+            const resip::Data text = resip::Data::from(mechanism);
+            serverMechanisms.emplace_back(text.data(), text.size());
+        }
+        const std::vector<hamelinports::EspOffer> offered = hamelinports::offeredEsp(
+                mSecurityClient ? std::string(mSecurityClient->current().c_str())
+                                : std::string());
+        hamelinports::EspChoice chosen;
+        std::vector<std::string> notes;
+        const bool haveChoice =
+                hamelinports::chooseEspMechanism(serverMechanisms, offered, &chosen, &notes);
+        for (const std::string& note : notes) {
+            LOGI("Security-Server %s", note.c_str());
+        }
+        if (!haveChoice) {
+            LOGE("AKA: no usable Security-Server mechanism among %zu (offered %zu)",
+                 serverMechanisms.size(), offered.size());
+            return false;
+        }
+        const std::string& alg = chosen.alg;
+        const uint32_t serverSpiC = chosen.spiC;
+        const uint32_t serverSpiS = chosen.spiS;
+        const int serverPortC = chosen.portC;
+        const int serverPortS = chosen.portS;
+        LOGI("Security-Server #%zu of %zu: alg=%s spi-c=%u spi-s=%u port-c=%d port-s=%d",
+             chosen.index, serverMechanisms.size(), alg.c_str(), serverSpiC, serverSpiS,
+             serverPortC, serverPortS);
 
         /* JNI upcall: Java runs USIM AKA AND installs the kernel xfrm
          * policies for the four SAs (TS 33.203 §7.4) before returning. */
@@ -755,24 +769,19 @@ private:
         origRequest.header(resip::h_Authorizations).clear();
         origRequest.header(resip::h_Authorizations).push_back(authHeader);
 
-        /* Security-Verify echoes Security-Server byte-for-byte (TS 33.203 §7.2.2).
-         * Stash for non-REGISTER decoration too. */
-        resip::Data secVerify(
-                resip::Data("ipsec-3gpp;q=0.088;alg=") + resip::Data(alg) +
-                ";mod=trans" +
-                ";spi-c=" + resip::Data(std::to_string(serverSpiC)) +
-                ";spi-s=" + resip::Data(std::to_string(serverSpiS)) +
-                ";port-c=" + resip::Data(std::to_string(serverPortC)) +
-                ";port-s=" + resip::Data(std::to_string(serverPortS)));
-        {
-            resip::Token t;
-            resip::ParseBuffer pb(secVerify.data(), secVerify.size());
-            t.parse(pb);
-            origRequest.header(resip::h_SecurityVerifies).clear();
-            origRequest.header(resip::h_SecurityVerifies).push_back(t);
+        /* Security-Verify mirrors the whole Security-Server list as received,
+         * so the P-CSCF can detect a bidding-down attack (TS 24.229
+         * §5.1.1.5.1, RFC 3329 §2.3.1). The tokens were never modified, so
+         * they encode their received text. Stash for non-REGISTER
+         * decoration too. */
+        std::vector<resip::Token> securityVerify;
+        origRequest.header(resip::h_SecurityVerifies).clear();
+        for (const resip::Token& mechanism : securityServers) {
+            securityVerify.push_back(mechanism);
+            origRequest.header(resip::h_SecurityVerifies).push_back(mechanism);
         }
         mCache.res = res;
-        mCache.securityVerifyValue = secVerify;
+        mCache.securityVerify = std::move(securityVerify);
         mCache.pcscfPortS = serverPortS;
 
         /* Bump CSeq for REGISTER 2. reSIProcate's base
@@ -827,6 +836,7 @@ private:
 
     Bridge*          mBridge = nullptr;
     AkaCache&        mCache;
+    std::shared_ptr<RegisterSecurityClient> mSecurityClient;
     std::string      mPcscfHost;
     unsigned int     mPortCTransportKey = 0;
     std::atomic<int> mAkaRounds{0};
@@ -2413,7 +2423,8 @@ public:
 
             mDum->setClientAuthManager(
                     std::make_unique<HamelinPortsImsAuthManager>(
-                            this, mAkaCache, pcscfHost, mPortCTransportKey));
+                            this, mAkaCache, mRegisterSecurityClient, pcscfHost,
+                            mPortCTransportKey));
             mDum->setClientRegistrationHandler(&mRegHandler);
 
             /* The AOR drives From and To in the REGISTER. Per 3GPP
