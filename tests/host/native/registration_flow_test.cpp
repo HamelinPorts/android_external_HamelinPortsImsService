@@ -1,4 +1,5 @@
 #include "resip/dum/DialogUsageManager.hxx"
+#include "resip/dum/AppDialogSet.hxx"
 #include "resip/dum/MasterProfile.hxx"
 #include "resip/dum/ClientInviteSession.hxx"
 #include "resip/dum/ServerInviteSession.hxx"
@@ -57,10 +58,13 @@ struct InviteProbe : TestInviteSessionHandler {
 };
 struct RegProbe : TestClientRegistrationHandler {
     std::function<void(const std::string&)> onPublicIdentity;
+    std::function<void(ClientRegistrationHandle)> onHandle;
     ClientRegistrationHandle handle;
     int successes=0;
     void onSuccess(ClientRegistrationHandle h,const SipMessage& response) override {
-        handle=h;++successes; onPublicIdentity(encoded(response.header(h_PAssociatedUris).front().uri()));
+        handle=h;++successes;
+        if(onHandle)onHandle(h);
+        onPublicIdentity(encoded(response.header(h_PAssociatedUris).front().uri()));
     }
 };
 struct AkaCache { int pcscfPortS=0; };
@@ -68,6 +72,8 @@ struct SipListenerCreation {};
 static constexpr unsigned NETWORK_UNSPECIFIED=0;
 static std::array<std::atomic<unsigned>,2> gSipNetwork;
 
+#include "subscription_diagnostics.h"
+#include "reg_subscription_retry.h"
 #include "production_subscription.inc"
 
 // Real DUM/transport/profile; JNI/network policy hooks are the explicit host boundary.
@@ -81,7 +87,13 @@ struct Bridge {
     HamelinPortsSubHandler mSubHandler;
     std::unordered_map<int,int> mSessionListeners;
     ClientRegistrationHandle mRegHandle;
+    std::vector<std::string> diagnostics;
+    hamelinports::SubscriptionDiagnostics mSubscriptionDiagnostics;
+    hamelinports::RegSubscriptionRetry mSubscriptionRetry;
+    DialogSetId mRegSubscriptionId{DialogSetId::Empty};
     bool mRegHandleValid=false,mStarted=false,mSubscribeFired=false;
+    std::atomic<bool> mDumRun{true};
+    std::atomic<bool> mIwlanKeepalive{false};
     std::vector<unsigned> mTransports;
     std::shared_ptr<int> mImsDecorator,mRegisterSecurityClient;
     AkaCache mAkaCache;
@@ -91,13 +103,17 @@ struct Bridge {
 
     void init() {
         mStack=std::make_unique<SipStack>();mDum=std::make_unique<DialogUsageManager>(*mStack);
+        mSubscriptionDiagnostics.output=[this](const std::string& line){diagnostics.push_back(line);};
+        INSTALL_SUBSCRIPTION_OBSERVER
         mProf=std::make_shared<MasterProfile>();mDum->setMasterProfile(mProf);
         mDum->setClientRegistrationHandler(&mRegHandler);mDum->setInviteSessionHandler(&mInviteHandler);
         mDum->addClientSubscriptionHandler("reg",&mSubHandler);
         mProf->addSupportedMethod(NOTIFY);mProf->addSupportedMethod(SUBSCRIBE);
         mStarted=true;
+        INSTALL_SUBSCRIPTION_RECOVERY
         INSTALL_PUBLIC_IDENTITY
     }
+    SUBSCRIPTION_METHODS
     ADD_TRANSPORTS
     TEARDOWN
 };
@@ -146,6 +162,7 @@ struct Fixture {
     }
     ~Fixture(){bridge.tearDown();close(listener);}
     void pump(){bridge.mStack->process(1);while(bridge.mDum->process()){};
+        POLL_SUBSCRIPTION_RECOVERY
         if(outgoing.fd<0){int fd=accept(listener,nullptr,nullptr);if(fd>=0){outgoing.fd=fd;fcntl(fd,F_SETFL,O_NONBLOCK);}}}
     std::unique_ptr<SipMessage> wait(Channel& channel,const std::function<bool(const SipMessage&)>& predicate,int limit=2000){
         auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(limit);
@@ -186,6 +203,7 @@ int main(){
         Bridge persistent;
         for(const auto& local:{loopback(),loopback(1)}){
             Fixture f(persistent,local.c_str());
+            const auto diagnosticStart=persistent.diagnostics.size();
             auto registration=f.bridge.mDum->makeRegistration(NameAddr(Data(identity())),f.bridge.mProf);
             Tuple registrationTarget(Data(loopback()),f.proxyPort,TCP);
             registrationTarget.mTransportKey=f.bridge.mPortCTransportKey;
@@ -200,6 +218,19 @@ int main(){
             f.connectIncoming();
             if(!staleNotify.empty()){f.incoming.sendText(staleNotify);f.response(f.incoming,481);++checks;}
             f.incoming.sendText(inbound(*sub,NOTIFY,1,"notify"));f.response(f.incoming,200);++checks;
+            auto observed=[&](const std::string& shape){
+                return std::any_of(persistent.diagnostics.begin()+diagnosticStart,persistent.diagnostics.end(),
+                    [&](const std::string& line){return line.find(shape)!=std::string::npos;});
+            };
+            check(observed("method=SUBSCRIBE stage=TX_QUEUED code=NONE role=REG_LIVE reason=FRESH"),"fresh subscription diagnostic");
+            check(observed("method=SUBSCRIBE stage=RX code=S200 role=REG_LIVE"),"actual SUBSCRIBE 200 diagnostic");
+            check(observed("method=NOTIFY stage=TX_QUEUED code=S200 role=REG_LIVE reason=ACCEPTED state=ACTIVE"),"actual live NOTIFY 200 diagnostic");
+            if(!staleNotify.empty()) check(observed("method=NOTIFY stage=TX_QUEUED code=S481 role=REG_STALE reason=RETIRED_SUBSCRIPTION"),"actual retired NOTIFY 481 diagnostic");
+            for(const auto& line:persistent.diagnostics) {
+                check(line.find("@") == std::string::npos && line.find("sip:") == std::string::npos &&
+                      line.find("Call-ID") == std::string::npos && line.find("peer") == std::string::npos,
+                      "diagnostics contain only enum fields");
+            }
             staleNotify=inbound(*sub,NOTIFY,2,"stale");
             int registered=f.bridge.mRegHandler.successes;
             f.bridge.mRegHandler.handle->requestRefresh();auto refresh=f.request(REGISTER);f.reply(*refresh);

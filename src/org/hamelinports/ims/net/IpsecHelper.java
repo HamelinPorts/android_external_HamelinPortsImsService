@@ -5,100 +5,69 @@ import android.net.IpSecAlgorithm;
 import android.net.IpSecManager;
 import android.net.IpSecTransform;
 import android.util.Log;
-
 import java.net.InetAddress;
+import java.util.Arrays;
+import org.hamelinports.ims.sip.SecurityClientOffer;
 
+/** Owned reservations and transactional construction of the four IMS SAs. */
 public final class IpsecHelper {
     private static final String TAG = "HamelinPortsIms";
-
     public static class IpsecResult implements AutoCloseable {
-        public IpSecTransform outTransform;   // SA1: UE:portC→PCSCF:portS, SPI=PCSCF spiS
-        public IpSecTransform outTransformS;  // SA3: UE:portS→PCSCF:portC, SPI=PCSCF spiC
-        public IpSecTransform inTransform;    // SA2: PCSCF:portS→UE:portC, SPI=UE spiC
-        public IpSecTransform inTransformS;   // SA4: PCSCF:portC→UE:portS, SPI=UE spiS
-        public IpSecManager.SecurityParameterIndex outSpi;
-        public IpSecManager.SecurityParameterIndex outSpiS;
-        public IpSecManager.SecurityParameterIndex inSpi;
-        public IpSecManager.SecurityParameterIndex inSpiS;
-
-        @Override
-        public void close() {
-            if (outTransform != null) outTransform.close();
-            if (outTransformS != null) outTransformS.close();
-            if (inTransform != null) inTransform.close();
-            if (inTransformS != null) inTransformS.close();
-            if (outSpi != null) outSpi.close();
-            if (outSpiS != null) outSpiS.close();
-            if (inSpi != null) inSpi.close();
-            if (inSpiS != null) inSpiS.close();
+        public IpSecTransform outTransform, outTransformS, inTransform, inTransformS;
+        public IpSecManager.SecurityParameterIndex outSpi, outSpiS, inSpi, inSpiS;
+        private boolean closed;
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed=true;
+            // One failure must never skip the remaining resources. No exception text/values.
+            for (AutoCloseable resource : new AutoCloseable[]{outTransform,outTransformS,inTransform,inTransformS,outSpi,outSpiS,inSpi,inSpiS}) {
+                if(resource!=null)try { resource.close(); } catch(Exception e) { Log.w(TAG,"IPSEC_CLEANUP outcome=RESOURCE_CLOSE_FAILED"); }
+            }
         }
     }
-
-    /**
-     * Set up two unidirectional transport-mode ESP SAs:
-     *   outbound (UE→P-CSCF): SPI = server's spi-s, key = IK
-     *   inbound  (P-CSCF→UE): SPI = UE's spi-s, key = IK
-     *
-     * All SAs use the negotiated integrity algorithm with the ESP key
-     * expanded from IK (TS 33.203 Annex I), null encryption.
-     *
-     * The UE binds to port-s (server port; we use 6100).
-     * The P-CSCF sends both responses and new requests (NOTIFY) on the same
-     * TCP connection to port-s, using UE's spi-s for the inbound SA.
-     */
-    public static IpsecResult setupTransportMode(
-            Context ctx,
-            InetAddress localAddr,
-            InetAddress pcscfAddr,
-            int serverSpiS,
-            int serverSpiC,
-            int ueSpiC,
-            int ueSpiS,
-            IntegrityAlgorithm integrity,
-            byte[] ik) throws Exception {
-
-        IpSecManager ism = ctx.getSystemService(IpSecManager.class);
-        IpsecResult result = new IpsecResult();
-
-        /* SPIs only: the integrity key must never reach the log. */
-        Log.i(TAG, "IPsec setup: alg=" + integrity.secAgreeName
-                + " serverSpiS=" + serverSpiS + " serverSpiC=" + serverSpiC
-                + " ueSpiC=" + ueSpiC + " ueSpiS=" + ueSpiS);
-
-        IpSecAlgorithm auth = new IpSecAlgorithm(ipSecName(integrity), integrity.espKey(ik),
-                IntegrityAlgorithm.TRUNCATION_BITS);
-
-        // Outbound: UE sends to P-CSCF. P-CSCF allocated spi-s for receiving.
-        result.outSpi = ism.allocateSecurityParameterIndex(pcscfAddr, serverSpiS);
-        result.outTransform = new IpSecTransform.Builder(ctx)
-                .setAuthentication(auth)
-                .buildTransportModeTransform(localAddr, result.outSpi);
-        Log.i(TAG, "IPsec outbound SA created: SPI=" + serverSpiS);
-
-        // Inbound SA #1: P-CSCF responses on the client connection use spi-c.
-        result.inSpi = ism.allocateSecurityParameterIndex(localAddr, ueSpiC);
-        result.inTransform = new IpSecTransform.Builder(ctx)
-                .setAuthentication(auth)
-                .buildTransportModeTransform(pcscfAddr, result.inSpi);
-        Log.i(TAG, "IPsec inbound SA #1 (spiC) created: SPI=" + ueSpiC);
-
-        // Inbound SA #2: P-CSCF server-initiated requests (NOTIFY) use spi-s.
-        // This SA exists in the kernel xfrm table and decrypts packets with spi-s.
-        result.inSpiS = ism.allocateSecurityParameterIndex(localAddr, ueSpiS);
-        result.inTransformS = new IpSecTransform.Builder(ctx)
-                .setAuthentication(auth)
-                .buildTransportModeTransform(pcscfAddr, result.inSpiS);
-        Log.i(TAG, "IPsec inbound SA #2 (spiS) created: SPI=" + ueSpiS);
-
-        // Outbound SA #2 (SA3): for server socket responses (SYN-ACK to NOTIFY).
-        // UE:portS → PCSCF:portC, encrypted with P-CSCF's spiC.
-        result.outSpiS = ism.allocateSecurityParameterIndex(pcscfAddr, serverSpiC);
-        result.outTransformS = new IpSecTransform.Builder(ctx)
-                .setAuthentication(auth)
-                .buildTransportModeTransform(localAddr, result.outSpiS);
-        Log.i(TAG, "IPsec outbound SA #2 (serverSpiC) created: SPI=" + serverSpiC);
-
-        return result;
+    public static IpsecResult reserveInbound(Context ctx, InetAddress local, SecurityClientOffer previous) throws Exception {
+        IpSecManager ism=ctx.getSystemService(IpSecManager.class);
+        for(int attempt=0;attempt<8;++attempt) {
+            IpsecResult result=new IpsecResult();boolean keep=false;
+            try {
+                result.inSpi=ism.allocateSecurityParameterIndex(local);
+                result.inSpiS=ism.allocateSecurityParameterIndex(local);
+                int c=result.inSpi.getSpi(),s=result.inSpiS.getSpi();
+                if(c==s || !validSpi(c) || !validSpi(s) || (previous!=null && (previous.usesSpi(c)||previous.usesSpi(s))))continue;
+                keep=true;return result;
+            } finally { if(!keep)result.close(); }
+        }
+        throw new IllegalStateException("IPSEC_RESERVATION_EXHAUSTED");
+    }
+    private static boolean validSpi(int spi) { return Integer.toUnsignedLong(spi)>=256; }
+    public static IpsecResult setupTransportMode(Context ctx,InetAddress local,InetAddress peer,
+            int serverSpiS,int serverSpiC,int ueSpiC,int ueSpiS,byte[] ik,
+            IntegrityAlgorithm integrity,IpsecResult result) throws Exception {
+        boolean committed=false;
+        try {
+            if(!validSpi(serverSpiC)||!validSpi(serverSpiS)||serverSpiC==serverSpiS
+                    || serverSpiC==ueSpiC || serverSpiC==ueSpiS || serverSpiS==ueSpiC || serverSpiS==ueSpiS)
+                throw new IllegalArgumentException("IPSEC_SERVER_SPI_INVALID");
+            if(result.inSpi==null || result.inSpiS==null || result.inSpi.getSpi()!=ueSpiC || result.inSpiS.getSpi()!=ueSpiS)
+                throw new IllegalArgumentException("IPSEC_RESERVATION_MISMATCH");
+            if (integrity == null) throw new IllegalArgumentException("IPSEC_ALGORITHM_UNSUPPORTED");
+            byte[] key = integrity.espKey(ik);
+            IpSecAlgorithm auth;
+            try {
+                auth = new IpSecAlgorithm(ipSecName(integrity), key,
+                        IntegrityAlgorithm.TRUNCATION_BITS);
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+            IpSecManager ism=ctx.getSystemService(IpSecManager.class);
+            result.outSpi=ism.allocateSecurityParameterIndex(peer,serverSpiS);
+            result.outTransform=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(local,result.outSpi);
+            result.inTransform=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(peer,result.inSpi);
+            result.inTransformS=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(peer,result.inSpiS);
+            result.outSpiS=ism.allocateSecurityParameterIndex(peer,serverSpiC);
+            result.outTransformS=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(local,result.outSpiS);
+            committed=true;Log.i(TAG,"IPSEC_SETUP outcome=COMPLETE sa_count=4");return result;
+        } finally {if(!committed)result.close();}
     }
 
     private static String ipSecName(IntegrityAlgorithm integrity) {

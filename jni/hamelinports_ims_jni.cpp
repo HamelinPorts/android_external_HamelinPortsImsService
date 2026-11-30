@@ -1,3 +1,5 @@
+#include "registered_keepalive_flow.h"
+#include "resip/stack/KeepAliveMessage.hxx"
 /*
  * HamelinPortsImsService JNI bridge.
  *
@@ -54,6 +56,8 @@
 #include "sec_agree.h"
 #include "sip_log_redact.h"
 #include "sip_private_logger.h"
+#include "subscription_diagnostics.h"
+#include "reg_subscription_retry.h"
 #include "sip_socket_discard.h"
 #include "sip_socket_guard.h"
 
@@ -233,6 +237,7 @@ hamelinports::ListenerMethodIds gIds;
  * later requests (Security-Verify on INVITE/MESSAGE etc.). */
 struct AkaCache {
     resip::Data res;
+    bool securityServerInvalid = false;
     /* The 401's Security-Server mechanisms as received; Security-Verify
      * mirrors them (TS 24.229 §5.1.1.5.1, RFC 3329 §2.3.1). */
     std::vector<resip::Token> securityVerify;
@@ -586,6 +591,37 @@ private:
  * IMS auth manager. Handles AKAv1-MD5 challenges + REGISTER 2 retarget.
  * --------------------------------------------------------------------- */
 
+static bool inspectSecurityServer(const resip::SipMessage& response,
+                                  const resip::Data& securityClient,
+                                  hamelinports::EspChoice& choice) {
+    try {
+        if (!response.exists(resip::h_SecurityServers) ||
+            response.header(resip::h_SecurityServers).empty()) {
+            LOGW("SECURITY_SERVER outcome=INVALID reason=MISSING_HEADER");
+            return false;
+        }
+        std::vector<std::string> serverMechanisms;
+        for (const resip::Token& mechanism : response.header(resip::h_SecurityServers)) {
+            const resip::Data text = resip::Data::from(mechanism);
+            serverMechanisms.emplace_back(text.data(), text.size());
+        }
+        const auto offered = hamelinports::offeredEsp(
+                std::string(securityClient.data(), securityClient.size()));
+        std::vector<std::string> notes;
+        const bool selected =
+                hamelinports::chooseEspMechanism(serverMechanisms, offered, &choice, &notes);
+        for (const auto& note : notes) {
+            LOGI("Security-Server %s", note.c_str());
+        }
+        LOGI("SECURITY_SERVER proposals=%zu outcome=%s", serverMechanisms.size(),
+             selected ? "SELECTED" : "INVALID");
+        return selected;
+    } catch (...) {
+        LOGW("SECURITY_SERVER outcome=INVALID reason=PARSE");
+        return false;
+    }
+}
+
 class HamelinPortsImsAuthManager : public resip::ClientAuthManager {
 public:
     HamelinPortsImsAuthManager(Bridge* bridge,
@@ -645,6 +681,19 @@ private:
                    resip::SipMessage&  origRequest,
                    const resip::SipMessage& response,
                    const resip::Auth& www) {
+        hamelinports::EspChoice chosen;
+        if (!inspectSecurityServer(response,
+                mSecurityClient ? mSecurityClient->current() : resip::Data::Empty, chosen)) {
+            mCache.securityServerInvalid = true;
+            return false;
+        }
+        const auto& securityServers = response.header(resip::h_SecurityServers);
+        const auto& alg = chosen.alg;
+        const uint32_t serverSpiC = chosen.spiC;
+        const uint32_t serverSpiS = chosen.spiS;
+        const int serverPortC = chosen.portC;
+        const int serverPortS = chosen.portS;
+
         if (!www.exists(resip::p_nonce)) {
             LOGE("AKA: WWW-Authenticate missing nonce");
             return false;
@@ -656,43 +705,6 @@ private:
             return false;
         }
         /* TS 33.203: nonce = base64(RAND || AUTN || serverdata) */
-
-        /* The SAs use one Security-Server mechanism: the most preferred
-         * one that matches our offer and carries SPIs and ports. */
-        if (!response.exists(resip::h_SecurityServers) ||
-            response.header(resip::h_SecurityServers).empty()) {
-            LOGE("AKA: 401 missing Security-Server");
-            return false;
-        }
-        const auto& securityServers = response.header(resip::h_SecurityServers);
-        std::vector<std::string> serverMechanisms;
-        for (const resip::Token& mechanism : securityServers) {
-            const resip::Data text = resip::Data::from(mechanism);
-            serverMechanisms.emplace_back(text.data(), text.size());
-        }
-        const std::vector<hamelinports::EspOffer> offered = hamelinports::offeredEsp(
-                mSecurityClient ? std::string(mSecurityClient->current().c_str())
-                                : std::string());
-        hamelinports::EspChoice chosen;
-        std::vector<std::string> notes;
-        const bool haveChoice =
-                hamelinports::chooseEspMechanism(serverMechanisms, offered, &chosen, &notes);
-        for (const std::string& note : notes) {
-            LOGI("Security-Server %s", note.c_str());
-        }
-        if (!haveChoice) {
-            LOGE("AKA: no usable Security-Server mechanism among %zu (offered %zu)",
-                 serverMechanisms.size(), offered.size());
-            return false;
-        }
-        const std::string& alg = chosen.alg;
-        const uint32_t serverSpiC = chosen.spiC;
-        const uint32_t serverSpiS = chosen.spiS;
-        const int serverPortC = chosen.portC;
-        const int serverPortS = chosen.portS;
-        LOGI("Security-Server #%zu of %zu: alg=%s spi-c=%u spi-s=%u port-c=%d port-s=%d",
-             chosen.index, serverMechanisms.size(), hamelinports::maskedLogValue(alg).c_str(), serverSpiC, serverSpiS,
-             serverPortC, serverPortS);
 
         /* JNI upcall: Java runs USIM AKA AND installs the kernel xfrm
          * policies for the four SAs (TS 33.203 §7.4) before returning. */
@@ -933,6 +945,7 @@ public:
     /** Bridge owning this handler. Set during Bridge construction so
      *  upcalls can find the slot-specific listener jobjects. */
     Bridge* mBridge = nullptr;
+    std::function<bool(const resip::SipMessage&)> securityRejected;
     /** Bridge sets this to receive the public identity on each 200 OK. */
     std::function<void(const std::string&)> onPublicIdentity;
     /** Bridge sets this so {@code nativeRefreshRegister} has a handle to
@@ -942,12 +955,22 @@ public:
     /** Bridge sets this to report the Expires we negotiated with the
      *  P-CSCF; Java schedules the renewal from it. */
     std::function<void(int)> onExpiresReported;
+    std::function<void(const resip::SipMessage&)> onKeepaliveRegistration;
+    /** Set only by the Java-owned refresh command, on the DUM thread. */
+    bool mLivenessOnly = false;
+    bool isLivenessRefresh(resip::ClientRegistrationHandle) const override {
+        return mLivenessOnly;
+    }
+
 
     void onSuccess(resip::ClientRegistrationHandle h,
                    const resip::SipMessage& response) override {
+        mLivenessOnly = false;
         const int code = response.header(resip::h_StatusLine).statusCode();
         LOGI("REGISTER onSuccess: %d %s", code,
              hamelinports::maskedLogValue(response.header(resip::h_StatusLine).reason().c_str()).c_str());
+
+        if (onKeepaliveRegistration) onKeepaliveRegistration(response);
 
         /* Capture the handle for the Java-driven refresh: DUM's own
          * refresh timer runs on CLOCK_MONOTONIC and stops in suspend. */
@@ -992,9 +1015,10 @@ public:
     }
     void onFailure(resip::ClientRegistrationHandle h,
                    const resip::SipMessage& response) override {
+        mLivenessOnly = false;
         const int code = response.header(resip::h_StatusLine).statusCode();
-        const std::string reason =
-                response.header(resip::h_StatusLine).reason().c_str();
+        const std::string reason = (code==401 && securityRejected && securityRejected(response))
+                ? "SECURITY_SERVER_INVALID" : response.header(resip::h_StatusLine).reason().c_str();
         /* Retry-After is an unsigned integer of seconds (RFC 3261
          * §20.33). RFC 3261 §21.5.4 describes its role on 503: the
          * server indicates when the request may be retried. Forward
@@ -1096,14 +1120,24 @@ private:
 
 /* Runs ClientRegistration::requestRefresh on the DUM thread. A handle is
  * only safe to dereference there; DUM is not thread-safe. */
+class KeepaliveCommand : public resip::DumCommandAdapter {
+public:
+    explicit KeepaliveCommand(std::function<void()> run) : mRun(std::move(run)) {}
+    void executeCommand() override { mRun(); }
+    EncodeStream& encodeBrief(EncodeStream& out) const override { return out << "KeepaliveCommand"; }
+private:
+    std::function<void()> mRun;
+};
+
 class RegistrationRefreshCommand : public resip::DumCommandAdapter {
 public:
     RegistrationRefreshCommand(resip::ClientRegistrationHandle handle,
-                               HamelinPortsRegHandler* regHandler)
-        : mHandle(handle), mRegHandler(regHandler) {}
+                               HamelinPortsRegHandler* regHandler, bool livenessOnly)
+        : mHandle(handle), mRegHandler(regHandler), mLivenessOnly(livenessOnly) {}
 
     void executeCommand() override {
         if (mHandle.isValid()) {
+            mRegHandler->mLivenessOnly = mLivenessOnly;
             mHandle->requestRefresh();
         } else {
             mRegHandler->onRefreshNotSent();
@@ -1117,6 +1151,7 @@ public:
 private:
     resip::ClientRegistrationHandle mHandle;
     HamelinPortsRegHandler* mRegHandler;
+    bool mLivenessOnly;
 };
 
 /* --------------------------------------------------------------------- *
@@ -1655,6 +1690,54 @@ public:
             if (media.name() == name) return &media;
         }
         return nullptr;
+    }
+
+    struct NegotiatedEvents { int pt = 0, rate = 0, mask = 0; };
+
+    static int eventMask(const resip::Data& parameters) {
+        if (parameters.empty()) return 0xfff;
+        const std::string value(parameters.c_str());
+        size_t offset = 0;
+        int mask = 0;
+        auto number = [&]() {
+            int result = 0, digits = 0;
+            while (offset < value.size() && value[offset] >= '0' && value[offset] <= '9') {
+                result = result * 10 + value[offset++] - '0';
+                if (result > 255) return -1;
+                ++digits;
+            }
+            return digits ? result : -1;
+        };
+        while (offset < value.size()) {
+            int first = number(), last = first;
+            if (offset < value.size() && value[offset] == '-') { ++offset; last = number(); }
+            if (first < 0 || last < first) return 0;
+            for (int event = first; event <= last && event < 12; ++event) mask |= 1 << event;
+            if (offset == value.size()) return mask;
+            if (value[offset++] != ',' || offset == value.size()) return 0;
+        }
+        return 0;
+    }
+
+    template <class Medium> static NegotiatedEvents negotiatedEvents(
+            const Medium& peer, const Medium* local, bool remoteOffer, int speechPt) {
+        if (!local || peer.port() == 0 || local->port() == 0) return {};
+        const auto& answer = remoteOffer ? *local : peer;
+        const auto& offer = remoteOffer ? peer : *local;
+        for (const auto& accepted : answer.codecs()) {
+            if (!resip::isEqualNoCase(accepted.getName(), "telephone-event")) continue;
+            const int pt = accepted.payloadType(), rate = accepted.getRate();
+            if (pt < 96 || pt > 127 || pt == speechPt || (rate != 8000 && rate != 16000)
+                    || (!accepted.encodingParameters().empty() && accepted.encodingParameters() != "1")) continue;
+            for (const auto& offered : offer.codecs()) {
+                if (offered.payloadType() != pt || offered.getRate() != rate
+                        || !resip::isEqualNoCase(offered.getName(), "telephone-event")
+                        || (!offered.encodingParameters().empty() && offered.encodingParameters() != "1")) continue;
+                int mask = eventMask(accepted.parameters()) & eventMask(offered.parameters());
+                if (mask != 0) return {pt, rate, mask};
+            }
+        }
+        return {};
     }
 
     enum class SdpEvent { LocalOffer, LocalAnswer, RemoteOffer, RemoteAnswer };
@@ -2351,6 +2434,7 @@ public:
         std::string audioCodec, audioFmtp;
         std::string videoCodec, videoFmtp;
 
+        NegotiatedEvents events;
         const auto& session = sdp.session();
         for (const auto& m : session.media()) {
             const std::string mname(m.name().c_str());
@@ -2365,6 +2449,7 @@ public:
                 const auto codec = negotiatedCodec(m, findMedium(localSdp, "audio"), remote, modification);
                 audioPt = codec.pt; audioRate = codec.rate;
                 audioCodec = codec.name.c_str(); audioFmtp = codec.fmtp.c_str();
+                events = negotiatedEvents(m, findMedium(localSdp, "audio"), remote, audioPt);
             } else if (mname == "video") {
                 videoIp = mip; videoPort = mport; videoRtcpPort = mrtcp;
                 const bool modification = remote || refreshed || (state && state->operation);
@@ -2400,7 +2485,8 @@ public:
             jstring jFmtp  = sdpString(env, audioFmtp);
             env->CallVoidMethod(listener.get(), gIds.callAnswer,
                                 jIp, (jint)audioPort, (jint)audioRtcpPort,
-                                (jint)audioPt, (jint)audioRate, jName, jFmtp);
+                                (jint)audioPt, (jint)audioRate, jName, jFmtp,
+                                (jint)events.pt, (jint)events.rate, (jint)events.mask);
             env->DeleteLocalRef(jIp);
             env->DeleteLocalRef(jName);
             env->DeleteLocalRef(jFmtp);
@@ -2785,6 +2871,9 @@ private:
  * --------------------------------------------------------------------- */
 class HamelinPortsSubHandler : public resip::ClientSubscriptionHandler {
 public:
+    bool handlesSubscriptionRecovery() const override { return true; }
+    std::function<void(resip::ClientSubscriptionHandle)> onAccepted;
+    std::function<void(resip::ClientSubscriptionHandle, unsigned)> onLost;
     void onNewSubscription(resip::ClientSubscriptionHandle,
                            const resip::SipMessage& notify) override {
         LOGI("SUBSCRIBE reg: first NOTIFY received");
@@ -2799,29 +2888,41 @@ public:
                         const resip::SipMessage& notify, bool /*outOfOrder*/) override {
         LOGI("SUBSCRIBE reg: update pending -> acceptUpdate");
         h->acceptUpdate();
+        if (onAccepted) onAccepted(h);
     }
     void onUpdateActive(resip::ClientSubscriptionHandle h,
                        const resip::SipMessage& notify, bool /*outOfOrder*/) override {
         LOGI("SUBSCRIBE reg: update active -> acceptUpdate");
         h->acceptUpdate();
+        if (onAccepted) onAccepted(h);
     }
     void onUpdateExtension(resip::ClientSubscriptionHandle h,
                           const resip::SipMessage& notify, bool /*outOfOrder*/) override {
         LOGI("SUBSCRIBE reg: update extension -> acceptUpdate");
         h->acceptUpdate();
+        if (onAccepted) onAccepted(h);
     }
     int onRequestRetry(resip::ClientSubscriptionHandle,
                       int retrySeconds, const resip::SipMessage& /*notify*/) override {
         LOGI("SUBSCRIBE reg: retry in %d s", retrySeconds);
         return -1;  /* don't retry */
     }
-    void onTerminated(resip::ClientSubscriptionHandle,
+    void onTerminated(resip::ClientSubscriptionHandle h,
                      const resip::SipMessage* msg) override {
         int code = 0;
         if (msg && msg->isResponse()) {
             code = msg->header(resip::h_StatusLine).statusCode();
         }
         LOGI("SUBSCRIBE reg: terminated (code=%d)", code);
+        unsigned retryAfter = 0;
+        try {
+            if (msg && msg->isResponse() && msg->exists(resip::h_RetryAfter))
+                retryAfter = msg->header(resip::h_RetryAfter).value();
+            else if (msg && msg->isRequest() && msg->exists(resip::h_SubscriptionState) &&
+                     msg->header(resip::h_SubscriptionState).exists(resip::p_retryAfter))
+                retryAfter = msg->header(resip::h_SubscriptionState).param(resip::p_retryAfter);
+        } catch (...) {}
+        if (onLost) onLost(h, retryAfter);
     }
 };
 
@@ -3011,6 +3112,11 @@ public:
                     nullptr, resip::DnsStub::EmptyNameserverList, nullptr,
                     /*stateless=*/false, kSipSocketHooks[mSlotId]);
             mDum   = std::make_unique<resip::DialogUsageManager>(*mStack);
+            mSubscriptionDiagnostics.output = [](const std::string& line) { LOGI("%s", line.c_str()); };
+            mDum->setSubscriptionObserver([this](const resip::SipMessage& message,
+                    resip::DialogUsageManager::SubscriptionStage stage) {
+                mSubscriptionDiagnostics.observe(message, stage);
+            });
             mProf  = std::make_shared<resip::MasterProfile>();
             mDum->setMasterProfile(mProf);
 
@@ -3046,8 +3152,28 @@ public:
                 mRegHandleValid = h.isValid();
                 mRegHandle = h;
             };
+            mRegHandler.onKeepaliveRegistration = [this](const resip::SipMessage& response) {
+                mKeepaliveFlow.registered(mIwlanKeepalive.load(), response.getSource(),
+                        mPortCTransportKey, mAkaCache.pcscfPortS);
+            };
+            mDum->setKeepalivePongObserver([this](const resip::Tuple& source) {
+                int sequence = mKeepaliveFlow.pong(source);
+                if (sequence) upcallKeepalive(sequence, 2);
+            });
             mRegHandler.onExpiresReported = [this](int expires) {
                 upcallExpiresReported(expires);
+            };
+            mSubHandler.onAccepted = [this](resip::ClientSubscriptionHandle h) {
+                std::lock_guard<std::mutex> g(mMu);
+                if (h.isValid() && h->getAppDialogSet()->getDialogSetId() == mRegSubscriptionId)
+                    mSubscriptionRetry.accepted();
+            };
+            mSubHandler.onLost = [this](resip::ClientSubscriptionHandle h, unsigned retryAfter) {
+                std::lock_guard<std::mutex> g(mMu);
+                if (!h.isValid() || h->getAppDialogSet()->getDialogSetId() != mRegSubscriptionId) return;
+                mSubscribeFired = false;
+                mSubscriptionRetry.terminated(resip::Timer::getTimeMs(), retryAfter);
+                LOGI("SUBSCRIBE reg: recovery scheduled");
             };
             mRegHandler.onPublicIdentity = [this](const std::string& uri) {
                 if (uri.empty()) return;
@@ -3059,38 +3185,8 @@ public:
                         LOGI("public identity set for outbound From: %s",
                              hamelinports::maskedLogValue(uri).c_str());
                     }
-                    if (mDum && !mSubscribeFired) {
-                        resip::NameAddr target{resip::Data(uri)};
-                        auto sub = mDum->makeSubscription(
-                                target, mProf, resip::Data("reg"));
-                        if (sub) {
-                            /* Large Expires so the reg-event
-                             * subscription does not require frequent
-                             * refreshes (RFC 3680 §3.3). */
-                            sub->header(resip::h_Expires).value() = 600000;
-                            /* Accept: application/reginfo+xml — per
-                             * RFC 3680 what reg-event carries. */
-                            resip::Mime mime("application", "reginfo+xml");
-                            sub->header(resip::h_Accepts).clear();
-                            sub->header(resip::h_Accepts).push_back(mime);
-
-                            /* Pin to the portC transport so the TCP
-                             * source port is UE portC and the xfrm
-                             * out-policy ESP-wraps the SUBSCRIBE. Same
-                             * pattern as sendSms. */
-                            if (mPortCTransportKey != 0 && mAkaCache.pcscfPortS != 0) {
-                                resip::Tuple dst(
-                                        resip::Data(mPcscfHostForSends),
-                                        mAkaCache.pcscfPortS, resip::TCP);
-                                dst.mTransportKey = mPortCTransportKey;
-                                sub->setDestination(dst);
-                            }
-
-                            mDum->send(sub);
-                            mSubscribeFired = true;
-                            LOGI("SUBSCRIBE reg fired for %s (portC-pinned)",
-                                 hamelinports::maskedLogValue(uri).c_str());
-                        }
+                    if (mDum && !mSubscribeFired && !mSubscriptionRetry.pending()) {
+                        sendRegSubscriptionOnDum(uri);
                     }
                 } catch (const std::exception& e) {
                     LOGE("onPublicIdentity exception: %s", hamelinports::maskedLogValue(e.what()).c_str());
@@ -3112,6 +3208,7 @@ public:
                         // Internal stack threads do not service application timers.
                         mStack->processTimers();
                         mDum->process(100);
+                        maintainRegSubscriptionOnDum();
                     }
                     catch (const std::exception& e) {
                         LOGE("DUM process threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
@@ -3187,8 +3284,7 @@ public:
             }
             mTransports.push_back(tC->getKey());
             mPortCTransportKey = tC->getKey();
-            LOGI("transport portC %s:%d key=%u (outgoing-bind)",
-                 hamelinports::maskedLogValue(localIp).c_str(), portC, tC->getKey());
+            LOGI("SIP_TRANSPORT role=CLIENT state=BOUND");
 
             resip::Transport* tS = mStack->addTransport(
                     resip::TCP, portS, ipv, resip::StunDisabled, ipIface);
@@ -3198,7 +3294,7 @@ public:
             mDum->setDialogDiagnosticPorts(portS, portC);
             mDum->setMissingToTagInterop(true);
             mLocalIpForCallId = localIp;
-            LOGI("transport portS %s:%d key=%u", hamelinports::maskedLogValue(localIp).c_str(), portS, tS->getKey());
+            LOGI("SIP_TRANSPORT role=SERVER state=BOUND");
 
             /* IMS Via convention: sent-by host:port in Via and Contact
              * must be the UE's PortS (listen port), regardless of which
@@ -3250,9 +3346,9 @@ public:
              * a known-accepted value. */
             mProf->setUserAgent(resip::Data("SM-A515F-WI1 Samsung IMS 6.0"));
 
-            /* No CRLF keepalive: the P-CSCF opens a new connection to
-             * port-s for MT requests, so an idle flow need not be held
-             * open, and every keepalive would wake the device. */
+            /* Java owns the IWLAN CRLF wakeup cadence on the registered
+             * protected client flow. Do not enable generic DUM keepalives:
+             * LTE and the P-CSCF's separate MT server flow stay unchanged. */
 
             /* Advertise the SIP methods we actually handle. Default is
              * "all methods" which emits an Allow list that omits MESSAGE
@@ -3885,6 +3981,57 @@ private:
         }
     }
 
+    bool sendRegSubscriptionOnDum(const std::string& uri) {
+        if (!mDum || mSubscribeFired) return false;
+
+        resip::NameAddr target{resip::Data(uri)};
+        auto sub = mDum->makeSubscription(
+                target, mProf, resip::Data("reg"));
+        if (sub) {
+            /* Large Expires so the reg-event
+             * subscription does not require frequent
+             * refreshes (RFC 3680 §3.3). */
+            sub->header(resip::h_Expires).value() = 600000;
+            /* Accept: application/reginfo+xml — per
+             * RFC 3680 what reg-event carries. */
+            resip::Mime mime("application", "reginfo+xml");
+            sub->header(resip::h_Accepts).clear();
+            sub->header(resip::h_Accepts).push_back(mime);
+
+            /* Pin to the portC transport so the TCP
+             * source port is UE portC and the xfrm
+             * out-policy ESP-wraps the SUBSCRIBE. Same
+             * pattern as sendSms. */
+            if (mPortCTransportKey != 0 && mAkaCache.pcscfPortS != 0) {
+                resip::Tuple dst(
+                        resip::Data(mPcscfHostForSends),
+                        mAkaCache.pcscfPortS, resip::TCP);
+                dst.mTransportKey = mPortCTransportKey;
+                sub->setDestination(dst);
+            }
+
+            mDum->send(sub);
+            mSubscribeFired = true;
+            mRegSubscriptionId = resip::DialogSetId(*sub);
+            LOGI("SUBSCRIBE reg fired for %s (portC-pinned)",
+                 hamelinports::maskedLogValue(uri).c_str());
+            return true;
+        }
+        return false;
+    }
+
+    void maintainRegSubscriptionOnDum(uint64_t now = resip::Timer::getTimeMs()) {
+        std::lock_guard<std::mutex> g(mMu);
+        if (!mDum || !mStarted || !mDumRun || !mRegHandleValid || !mRegHandle.isValid() ||
+            mRegHandle->whenExpires() == 0 || mPublicIdentity.empty() || !mSubscriptionRetry.due(now)) return;
+        mSubscriptionRetry.dispatched();
+        try {
+            if (sendRegSubscriptionOnDum(mPublicIdentity)) return;
+        } catch (...) {}
+        mSubscriptionRetry.terminated(now);
+        LOGI("SUBSCRIBE reg: recovery dispatch deferred");
+    }
+
     bool postCallControl(std::function<void()> action) {
         std::lock_guard<std::mutex> g(mMu);
         if (!mStarted || !mDumRun || !mDum) return false;
@@ -3899,6 +4046,12 @@ private:
          * decorator gets its Bridge* via the make_shared below at
          * startRegister time. */
         mRegHandler.mBridge = this;
+        mRegHandler.securityRejected = [this](const resip::SipMessage& response) {
+            hamelinports::EspChoice chosen;
+            return mAkaCache.securityServerInvalid || !inspectSecurityServer(
+                    response, mRegisterSecurityClient ? mRegisterSecurityClient->current() : resip::Data::Empty,
+                    chosen);
+        };
         mInviteHandler.mBridge = this;
         mSmsHandler.mBridge = this;
     }
@@ -3922,11 +4075,15 @@ private:
         mSessionListeners.clear();
         mRegHandle = resip::ClientRegistrationHandle::NotValid();
         mRegHandleValid = false;
+        mIwlanKeepalive.store(false);
         // A fresh DUM owns no reg-event dialog, even when this Bridge is reused.
         mSubscribeFired = false;
+        mSubscriptionRetry.reset();
+        mRegSubscriptionId = resip::DialogSetId::Empty;
         mTransports.clear();
         mImsDecorator.reset();
         mRegisterSecurityClient.reset();
+        mSubscriptionDiagnostics.retire();
         mDum.reset();
         mStack.reset();
         mProf.reset();
@@ -3957,7 +4114,10 @@ private:
      *  that receives the IMPU form returns 404 because it doesn't
      *  know that identity publicly. */
     std::string                                mPublicIdentity;
+    hamelinports::SubscriptionDiagnostics mSubscriptionDiagnostics;
     bool                                       mSubscribeFired = false;
+    hamelinports::RegSubscriptionRetry mSubscriptionRetry;
+    resip::DialogSetId mRegSubscriptionId{resip::DialogSetId::Empty};
     std::shared_ptr<ImsDecorator>              mImsDecorator;
     std::shared_ptr<RegisterSecurityClient>    mRegisterSecurityClient;
     HamelinPortsRegHandler                          mRegHandler;
@@ -3972,6 +4132,8 @@ private:
      * mMu, dereference only on the DUM thread. */
     resip::ClientRegistrationHandle            mRegHandle;
     bool                                       mRegHandleValid = false;
+    std::atomic<bool> mIwlanKeepalive{false};
+    hamelinports::RegisteredKeepaliveFlow mKeepaliveFlow;
 
 public:
     /* Slot identity. Process-wide there are one Bridge per slot, looked
@@ -3998,7 +4160,39 @@ public:
      *  only dereferenced inside the command, on the DUM thread. A non-empty
      *  {@code securityClient} is offered by this and later REGISTERs; empty
      *  restores the registration's offer. */
-    bool refreshRegister(const std::string& securityClient) {
+    void configureIwlanKeepalive(bool enabled) { mIwlanKeepalive.store(enabled); }
+
+    bool sendKeepalive(int sequence) {
+        std::lock_guard<std::mutex> g(mMu);
+        if (!mStarted || !mDum || !mIwlanKeepalive.load()) return false;
+        mDum->post(new KeepaliveCommand([this, sequence]() {
+            resip::Tuple flow;
+            if (!mIwlanKeepalive.load() || !mKeepaliveFlow.ping(sequence, flow)) {
+                upcallKeepalive(sequence, 3);
+                return;
+            }
+            resip::KeepAliveMessage ping;
+            mStack->sendTo(ping, flow, mDum.get());
+            // Accepted by the stack's existing-flow queue; a pong proves peer receipt.
+            upcallKeepalive(sequence, 1);
+        }));
+        return true;
+    }
+
+    void upcallKeepalive(int sequence, int event) {
+        if (!mRegListener.isSet() || !gIds.keepalive) return;
+        bool attached = false;
+        JNIEnv* env = attachJni(&attached);
+        if (!env) return;
+        {
+            ScopedListener listener(env, mRegListener);
+            if (listener) env->CallVoidMethod(listener.get(), gIds.keepalive, (jint)sequence, (jint)event);
+        }
+        if (env->ExceptionCheck()) { env->ExceptionClear(); LOGW("CRLF callback exception cleared"); }
+        if (attached) gJvm->DetachCurrentThread();
+    }
+
+    bool refreshRegister(const std::string& securityClient, bool livenessOnly) {
         std::lock_guard<std::mutex> g(mMu);
         if (!mStarted || !mDum) return false;
         if (!mRegHandleValid) {
@@ -4011,7 +4205,7 @@ public:
             }
             LOGI("refreshRegister: requesting refresh via ClientRegistration (%s Security-Client)",
                  securityClient.empty() ? "registration's" : "new");
-            mDum->post(new RegistrationRefreshCommand(mRegHandle, &mRegHandler));
+            mDum->post(new RegistrationRefreshCommand(mRegHandle, &mRegHandler, livenessOnly));
             return true;
         } catch (const std::exception& e) {
             LOGE("refreshRegister threw: %s", hamelinports::maskedLogValue(e.what()).c_str());
@@ -4406,13 +4600,28 @@ Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeSetRegistrationListener
     b->mRegListener.set(env, listener);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeConfigureIwlanKeepalive(
+        JNIEnv*, jclass, jint slotId, jboolean enabled) {
+    BRIDGE_OR_VOID();
+    b->configureIwlanKeepalive(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeSendKeepalive(
+        JNIEnv*, jclass, jint slotId, jint sequence) {
+    BRIDGE_OR(JNI_FALSE);
+    try { return b->sendKeepalive(sequence) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeRefreshRegister(
-        JNIEnv* env, jclass /*clazz*/, jint slotId, jstring jSecurityClient)
+        JNIEnv* env, jclass /*clazz*/, jint slotId, jstring jSecurityClient, jboolean livenessOnly)
 {
     BRIDGE_OR(JNI_FALSE);
     const std::string securityClient = jstrUtf(env, jSecurityClient);
-    try { return b->refreshRegister(securityClient) ? JNI_TRUE : JNI_FALSE; }
+    try { return b->refreshRegister(securityClient, livenessOnly == JNI_TRUE) ? JNI_TRUE : JNI_FALSE; }
     catch (...) { return JNI_FALSE; }
 }
 

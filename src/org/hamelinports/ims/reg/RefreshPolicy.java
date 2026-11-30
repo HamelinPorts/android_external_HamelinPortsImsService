@@ -7,10 +7,10 @@ package org.hamelinports.ims.reg;
  * including suspend). Pure Java, no {@code android.*}, so the host tests
  * drive it directly.
  *
- * <p>The network answers every in-dialog refresh with {@code 503} and a
- * {@code Retry-After} of up to 599 s, so renewal in practice is a fresh
- * registration after that wait. The renewal window therefore ends 900 s
- * before expiry, which leaves at least 300 s after the longest observed wait.
+ * <p>Normal renewal stays at 40–45 minutes for a one-hour grant, leaving
+ * room for the r12 network 503/Retry-After recovery. Separate IWLAN liveness
+ * probes run in 225–300 second windows. An answered liveness probe proves
+ * the path, without a fresh registration or extension of the remote lease.
  */
 public final class RefreshPolicy {
 
@@ -66,6 +66,9 @@ public final class RefreshPolicy {
     public static final long LONG_TAIL_RETRY_MS = 30 * 60_000L;
     /** Smallest accepted test override of the refresh point. */
     public static final int MIN_REFRESH_OVERRIDE_SEC = 30;
+    /** IWLAN liveness period; independent of normal lease renewal. */
+    public static final int IWLAN_REFRESH_SEC = 300;
+
     /** Recheck interval for a fresh registration held back by an active call. */
     public static final long ACTIVE_CALL_RECHECK_MS = 60_000;
 
@@ -78,7 +81,32 @@ public final class RefreshPolicy {
     /** A longer Retry-After is treated as "server gone": terminal failure instead of a retry. */
     static final int MAX_RETRY_AFTER_SEC = 86_400;
 
+    /** Monotonic, per-controller budget; never reset by a PDN flap/fresh attempt. */
+    public static final class SecurityRetryBudget {
+        private static final long[] DELAYS = {2000,8000,30000};
+        private int used;
+        private long episode=-1;
+        public long next(long now,int retryAfterSec) {
+            if(episode<0 || now-episode>=LONG_TAIL_RETRY_MS){used=0;episode=now;}
+            if(used>=DELAYS.length)return -1;
+            long delay=DELAYS[used++];
+            return Math.max(delay,Math.max(0L,retryAfterSec)*1000L);
+        }
+        public int attempts(){return used;}
+        public void success(){used=0;episode=-1;}
+    }
+
     private RefreshPolicy() {}
+
+    /** Probe spacing honors Retry-After; only the probe is postponed. */
+    public static Window livenessWindow(long nowMs, int overrideSec, int retryAfterSec) {
+        int period = overrideSec >= MIN_REFRESH_OVERRIDE_SEC && overrideSec < IWLAN_REFRESH_SEC
+                ? overrideSec : IWLAN_REFRESH_SEC;
+        long floorMs = Math.max(0L, retryAfterSec) * 1000L;
+        long start = Math.max(period * 750L, floorMs);
+        long end = Math.max(period * 1000L, floorMs);
+        return new Window(nowMs + start, end - start);
+    }
 
     /**
      * Latest re-registration point per 3GPP TS 24.229 §5.1.1.4.1, relative to
@@ -161,7 +189,7 @@ public final class RefreshPolicy {
         if (s.isLapsed(nowMs)) {
             return freshAllowed ? Action.FRESH : Action.REARM;
         }
-        if (s.ageMs(nowMs) >= s.renewalWindow().startMs) {
+        if (nowMs >= s.nextRefreshWindow().startMs) {
             return Action.REFRESH;
         }
         return Action.REARM;
@@ -186,9 +214,12 @@ public final class RefreshPolicy {
         if (s.isLapsed(nowMs)) {
             return new Window(Math.max(nowMs, floorMs), RETRY_WINDOW_MS);
         }
-        Window w = s.renewalWindow();
-        if (s.ageMs(nowMs) < w.startMs) {
-            return new Window(s.regOkMs() + w.startMs, w.lengthMs);
+        Window w = s.nextRefreshWindow();
+        if (nowMs < w.startMs) return w;
+        // A completed probe can leave the normal renewal due right now.
+        if (w.startMs != s.regOkMs() + s.renewalWindow().startMs
+                || s.lastPathProofMs() > s.regOkMs()) {
+            return new Window(nowMs, Math.max(0, w.endMs() - nowMs));
         }
         return new Window(s.lapseAtMs(), RETRY_WINDOW_MS);
     }

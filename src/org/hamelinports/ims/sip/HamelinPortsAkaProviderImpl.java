@@ -48,13 +48,14 @@ public final class HamelinPortsAkaProviderImpl
                                   SecurityClientOffer ueSec,
                                   InetAddress pcscf,
                                   InetAddress localAddr,
-                                  String localIp) {
+                                  String localIp, IpsecHelper.IpsecResult reserved) {
         mContext   = ctx;
         mSlotId    = slotId;
         mUeSec     = ueSec;
         mPcscf     = pcscf;
         mLocalAddr = localAddr;
         mLocalIp   = localIp;
+        mIpsec = reserved;
     }
 
     @Override
@@ -64,7 +65,7 @@ public final class HamelinPortsAkaProviderImpl
                                      String alg) {
         IntegrityAlgorithm integrity = IntegrityAlgorithm.fromSecAgreeName(alg);
         if (integrity == null) {
-            Log.e(TAG, "AKA: unsupported Security-Server alg " + alg);
+            Log.e(TAG, "AKA: unsupported Security-Server algorithm");
             return null;
         }
         AkaHelper.Challenge ch = new AkaHelper.Challenge();
@@ -89,23 +90,24 @@ public final class HamelinPortsAkaProviderImpl
             mIpsec = IpsecHelper.setupTransportMode(
                     mContext, mLocalAddr, mPcscf,
                     (int) serverSpiS, (int) serverSpiC,
-                    mUeSec.spiC, mUeSec.spiS, integrity, aka.ik);
+                    mUeSec.spiC, mUeSec.spiS, aka.ik, integrity, mIpsec);
 
             // Install kernel-wide port-pair xfrm policies (selectors
             // that reference the SAs by SPI — this is what makes the
             // kernel ESP-wrap reSIProcate's plain TCP traffic).
             String pcscfStr = stripScope(mPcscf.getHostAddress());
             EspRoutingFix.addRule(mLocalIp);
+            mPolicyPcscfPortC = serverPortC;
+            mPolicyPcscfPortS = serverPortS;
             EspRoutingFix.addXfrmPolicy(mSlotId, mLocalIp, pcscfStr,
                     mUeSec.portC, mUeSec.portS,
                     serverPortC, serverPortS,
                     (int) serverSpiC, (int) serverSpiS);
-            mPolicyPcscfPortC = serverPortC;
-            mPolicyPcscfPortS = serverPortS;
 
             return new AkaResult(aka.res, aka.ck, aka.ik);
         } catch (Exception e) {
-            Log.e(TAG, "IPsec setup failed", e);
+            close();
+            Log.e(TAG, "IPSEC_SETUP outcome=FAILED");
             return null;
         }
     }

@@ -35,6 +35,19 @@ public final class SecurityClientOffer {
         return new SecurityClientOffer(spiC, spiC + 1, portC, portC - 1);
     }
 
+    /** New ports for a fresh transaction; a bounded search cannot hang on RNG failure. */
+    public static SecurityClientOffer fresh(Random random, SecurityClientOffer previous) {
+        for(int i=0;i<64;++i){SecurityClientOffer offer=initial(random);
+            if(previous==null || (offer.portC!=previous.portC && offer.portS!=previous.portS))return offer;
+        }
+        throw new IllegalStateException("SECURITY_PORT_SELECTION_EXHAUSTED");
+    }
+    public SecurityClientOffer withReservedSpis(int c,int s) {
+        if(Integer.toUnsignedLong(c)<256 || Integer.toUnsignedLong(s)<256 || c==s)
+            throw new IllegalArgumentException("SECURITY_SPI_INVALID");
+        return new SecurityClientOffer(c,s,portC,portS);
+    }
+
     /**
      * The offer of a re-registration over this offer's SAs (TS 33.203 §7.4):
      * new SPIs that collide with neither of this offer's, a new port-c and the
@@ -52,7 +65,7 @@ public final class SecurityClientOffer {
         return new SecurityClientOffer(newSpiC, newSpiC + 1, newPortC, portS);
     }
 
-    private boolean usesSpi(int spi) {
+    public boolean usesSpi(int spi) {
         return spi == spiC || spi == spiS;
     }
 
@@ -63,8 +76,8 @@ public final class SecurityClientOffer {
      */
     public String headerValue() {
         String common = "ipsec-3gpp;prot=esp;mod=trans"
-                + ";spi-c=" + spiC
-                + ";spi-s=" + spiS
+                + ";spi-c=" + Integer.toUnsignedString(spiC)
+                + ";spi-s=" + Integer.toUnsignedString(spiS)
                 + ";port-c=" + portC
                 + ";port-s=" + portS;
         StringBuilder value = new StringBuilder();

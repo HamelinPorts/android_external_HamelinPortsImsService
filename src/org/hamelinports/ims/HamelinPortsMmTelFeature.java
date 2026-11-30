@@ -214,6 +214,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
 
     void onIncomingSessionGone(HamelinPortsIncomingCallSession s) {
         mCalls.remove(s);
+        mRegController.onCallEnded();
     }
 
     /** Fired by the native stack when a server-side dialog terminates
@@ -274,6 +275,7 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
      *  {@link #createCallSession} to do garbage-collection. */
     void onCallSessionGone(HamelinPortsCallSession s) {
         mCalls.remove(s);
+        mRegController.onCallEnded();
     }
 
     /** Called by {@link ImsRegistrationController} when the IMS
