@@ -351,6 +351,9 @@ struct Pair {
             check(!record.audio.empty());
         }
     }
+    // This call-only fixture owns no registration/subscription. The production
+    // recovery implementation is exercised by subscription-race-host-test.py.
+    void maintainRegSubscriptionOnDum() {}
     void localOnly() {
         if (threaded) {
             auto* mStack = &localStack;

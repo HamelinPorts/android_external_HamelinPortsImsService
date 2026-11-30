@@ -23,19 +23,77 @@ public final class SdpNegotiation {
     public static int[] telephoneEvent(String text) {
         if (text == null) return new int[] {0, 0};
         for (Media media : parse(text).media) {
-            if (!"audio".equals(media.kind)) continue;
+            if (!"audio".equals(media.kind) || "0".equals(media.port)) continue;
             for (String payload : media.payloads) {
                 String codec = encoding(media, payload);
                 if (!codec.startsWith("telephone-event/")) continue;
                 try {
                     int pt = Integer.parseInt(payload);
                     int rate = Integer.parseInt(codec.split("/")[1]);
-                    if (pt < 96 || pt > 127 || rate <= 0 || rate / 1000 > 127) throw new IllegalArgumentException("invalid event format");
+                    if (pt < 96 || pt > 127) throw new IllegalArgumentException("invalid event format");
+                    if (rate != 8000 && rate != 16000) continue;
                     return new int[] {pt, rate};
                 } catch (NumberFormatException e) { throw new IllegalArgumentException("invalid event format"); }
             }
         }
         return new int[] {0, 0};
+    }
+    /** Twelve-key mask; missing fmtp retains the standard DTMF event set. */
+    public static int telephoneEventMask(String text) {
+        int[] selected = telephoneEvent(text);
+        if (selected[0] == 0) return 0;
+        for (Media media : parse(text).media) {
+            if (!"audio".equals(media.kind) || "0".equals(media.port)) continue;
+            String value = media.formats.get(Integer.toString(selected[0]));
+            if (value == null) return 0xfff;
+            int mask = 0;
+            try {
+                for (String part : value.split(",", -1)) {
+                    if (!part.matches("[0-9]+(-[0-9]+)?")) return 0;
+                    String[] range = part.split("-");
+                    int first = Integer.parseInt(range[0]);
+                    int last = range.length == 1 ? first : Integer.parseInt(range[1]);
+                    if (first > last || last > 255) return 0;
+                    for (int event = first; event <= Math.min(last, 11); event++) mask |= 1 << event;
+                }
+                return mask;
+            } catch (NumberFormatException e) { return 0; }
+        }
+        return 0;
+    }
+    /** Replace offered event attributes with the actual accepted answer metadata. */
+    public static String withTelephoneEvent(String text, int pt, int rate, int mask) {
+        boolean enabled = pt >= 96 && pt <= 127 && (rate == 8000 || rate == 16000)
+                && (mask & 0xfff) != 0;
+        StringBuilder out = new StringBuilder();
+        Sdp parsed = parse(text);
+        for (String line : parsed.session) out.append(line).append("\r\n");
+        for (Media media : parsed.media) {
+            Set<String> events = new LinkedHashSet<>();
+            if ("audio".equals(media.kind)) for (String payload : media.payloads) {
+                if (encoding(media, payload).startsWith("telephone-event/")) events.add(payload);
+            }
+            List<String> payloads = new ArrayList<>(media.payloads);
+            payloads.removeAll(events);
+            boolean add = "audio".equals(media.kind) && !"0".equals(media.port) && enabled;
+            if (add && payloads.contains(Integer.toString(pt))) add = false;
+            if (add) payloads.add(Integer.toString(pt));
+            out.append("m=").append(media.kind).append(' ').append(media.port).append(' ')
+                    .append(media.protocol).append(' ').append(String.join(" ", payloads)).append("\r\n");
+            for (String line : media.lines) {
+                boolean eventAttribute = false;
+                for (String payload : events) if (line.startsWith("a=rtpmap:" + payload + " ")
+                        || line.startsWith("a=fmtp:" + payload + " ")) eventAttribute = true;
+                if (!eventAttribute) out.append(line).append("\r\n");
+            }
+            if (add) {
+                out.append("a=rtpmap:").append(pt).append(" telephone-event/").append(rate).append("\r\n");
+                List<String> accepted = new ArrayList<>();
+                for (int event = 0; event < 12; event++) if ((mask & (1 << event)) != 0) accepted.add(Integer.toString(event));
+                out.append("a=fmtp:").append(pt).append(' ').append(String.join(",", accepted)).append("\r\n");
+            }
+        }
+        return out.toString();
     }
     private static final class Media {
         String kind, port, protocol;

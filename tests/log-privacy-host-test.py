@@ -12,11 +12,11 @@ JAVA = {
     'HamelinPortsSmsImpl.java': ['SMSC URI domain empty', 'RP-ACK destination=', 'MO MESSAGE SIP ', 'MO SMS failed at SIP layer:'],
     'sip/SipClient.java': ['sim not ready:', 'device instance=', 'credentials subscriber=', 'getWifiBssidForPani failed:', 'getCellIdForPani failed:'],
     'sip/HamelinPortsSipStack.java': ['native bridge unavailable:'],
-    'net/EspRoutingFix.java': ['ESP routing rule added for', 'xfrm 4-policy trigger set:', 'xfrm flush trigger failed'],
+    'net/EspRoutingFix.java': ['ESP routing rule added for', 'XFRM_POLICY outcome=INSTALL_REQUESTED', 'xfrm flush trigger failed'],
     'CarrierConfigInjector.java': ['" addr(s)"', '" -> NXDOMAIN"', '" unexpected: "', 'override digest failed:', 'carrier config unreadable'],
 }
 NATIVE = ['AKA: REGISTER 2 destination pinned', 'retargeted to %s (outbound-proxy updated)',
-          'public identity set', 'SUBSCRIBE reg fired', 'transport portC ', 'transport portS ',
+          'public identity set', 'SUBSCRIBE reg fired', 'SIP_TRANSPORT role=CLIENT', 'SIP_TRANSPORT role=SERVER',
           'Via/Contact host:port', 'startRegister submitted:', 'MESSAGE submitted:']
 
 def expressions(text, prefix, markers):

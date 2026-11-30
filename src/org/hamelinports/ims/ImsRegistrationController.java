@@ -22,6 +22,7 @@ import android.telephony.ims.ImsReasonInfo;
 import android.telephony.ims.stub.ImsRegistrationImplBase;
 import android.util.Log;
 
+import org.hamelinports.ims.net.IpsecHelper;
 import org.hamelinports.ims.config.IwlanFallbackPolicy;
 import org.hamelinports.ims.modem.IImsModemBridge;
 import org.hamelinports.ims.modem.ImsModemBridgeFactory;
@@ -29,6 +30,7 @@ import org.hamelinports.ims.reg.AttemptReadiness;
 import org.hamelinports.ims.reg.DeferredRequests;
 import org.hamelinports.ims.reg.ImsPdnWatchdogPolicy;
 import org.hamelinports.ims.reg.IwlanFallbackTracker;
+import org.hamelinports.ims.reg.IwlanKeepaliveState;
 import org.hamelinports.ims.reg.OutgoingGate;
 import org.hamelinports.ims.reg.RefreshPolicy;
 import org.hamelinports.ims.reg.RegistrationSnapshot;
@@ -86,6 +88,8 @@ public class ImsRegistrationController {
     private final AlarmManager mAlarmManager;
     private final PowerManager mPowerManager;
     private final PowerManager.WakeLock mWakeLock;
+    private final PowerManager.WakeLock mKeepaliveWakeLock;
+    private final IwlanKeepaliveState mKeepalive = new IwlanKeepaliveState();
     private final Handler mHandler;
     /** Token for delayed registration work that a teardown must cancel. */
     private final Object mDelayedRegWork = new Object();
@@ -100,6 +104,11 @@ public class ImsRegistrationController {
     private HamelinPortsAkaProviderImpl mAkaProvider;
     /** What the framework was last told; it stays REGISTERED during a quick renewal. */
     private boolean mFrameworkRegistered;
+    /** Loss publication held while an IWLAN dialog still needs the stack. */
+    private int mDeferredIwlanLossGen = -1;
+    private int mDeferredIwlanLossReason;
+    private int mDeferredIwlanLossSipCode;
+    private boolean mDeferredIwlanLossModem;
     private int mRequestedExpiresSec = DEFAULT_REQUESTED_EXPIRES_SEC;
     private int mReportedExpiresSec;
     /** Index into mPcscfs for the next REGISTER; bumped on a 408. */
@@ -131,6 +140,7 @@ public class ImsRegistrationController {
     private final Object mActivationRecheck = new Object();
     /** Security-Client offer of the last attempt, i.e. of the SAs in use once registered. */
     private SecurityClientOffer mSecurityOffer;
+    private final RefreshPolicy.SecurityRetryBudget mSecurityRetries = new RefreshPolicy.SecurityRetryBudget();
     /** The outstanding refresh offered a new Security-Client; its answer is logged. */
     private boolean mRefreshOffersNewSa;
 
@@ -242,6 +252,8 @@ public class ImsRegistrationController {
         mWakeLock = mPowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG);
         /* Every acquire carries its own timeout; a counted lock could leak. */
         mWakeLock.setReferenceCounted(false);
+        mKeepaliveWakeLock = mPowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG + ":crlf");
+        mKeepaliveWakeLock.setReferenceCounted(false);
         mModemBridge = ImsModemBridgeFactory.create(context, slotId);
         mStack = new HamelinPortsSipStack(slotId);
         HandlerThread thread = new HandlerThread("ims-reg-" + slotId);
@@ -316,6 +328,25 @@ public class ImsRegistrationController {
             if (lapsed) mPendingOutgoingChecks.decrementAndGet();
             publishState();
         });
+    }
+
+    /** Posted after either MO or MT session removal, on the registration owner. */
+    public void onCallEnded() {
+        mHandler.post(this::handleCallEnded);
+    }
+
+    private void handleCallEnded() {
+        if (isCallActive()) return;
+        if (isIwlanIface(mLastBoundIface)) {
+            if (mDeferredIwlanLossGen == mState.generation()) {
+                notifyDeregistered(mDeferredIwlanLossReason, mDeferredIwlanLossSipCode,
+                        mDeferredIwlanLossModem);
+            }
+            mState.onCallEnded(SystemClock.elapsedRealtime());
+            logIwlanPath(RegistrationState.PathEvent.CALL_ENDED);
+        }
+        mDeferredIwlanLossGen = -1;
+        checkRegistration("CALL_ENDED");
     }
 
     public Context getContext() { return mContext; }
@@ -758,6 +789,19 @@ public class ImsRegistrationController {
         return iface != null && iface.startsWith("ipsec");
     }
 
+    private void logIwlanPath(RegistrationState.PathEvent event) {
+        if (isIwlanIface(mLastBoundIface)) {
+            Log.i(TAG, "IWLAN_PATH health=" + mState.pathHealth() + " reason=" + event);
+        }
+    }
+
+    private void markIwlanPathDead(RegistrationState.PathEvent event, int sipCode) {
+        if (!mState.markIwlanPathDead(mState.generation(), isIwlanIface(mLastBoundIface))) return;
+        logIwlanPath(event);
+        publishSnapshot(SystemClock.elapsedRealtime());
+        reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, sipCode, true);
+    }
+
     /**
      * A transport-class failure: a REGISTER failure the stack generated
      * itself, or a P-CSCF probe that timed out or found no route. On IWLAN
@@ -831,6 +875,7 @@ public class ImsRegistrationController {
      */
     private void checkRegistration(String trigger) {
         long now = SystemClock.elapsedRealtime();
+        serviceKeepalive(now);
         expireFallbackPending(now);
         RefreshPolicy.Action action = RefreshPolicy.decide(mState, now);
         switch (action) {
@@ -868,6 +913,58 @@ public class ImsRegistrationController {
         publishState();
     }
 
+    private void logKeepalive(IwlanKeepaliveState.Event event) {
+        if (!isIwlanIface(mLastBoundIface)) return;
+        Log.i(TAG, "IWLAN_CRLF event=" + event + " mode=" + mKeepalive.mode()
+                + " pings=" + mKeepalive.pings() + " pongs=" + mKeepalive.pongs()
+                + " suspects=" + mKeepalive.suspects());
+    }
+
+    private void releaseKeepaliveWakeLock() {
+        if (mKeepaliveWakeLock.isHeld()) mKeepaliveWakeLock.release();
+    }
+
+    private void serviceKeepalive(long now) {
+        if (!isIwlanIface(mLastBoundIface) || !mKeepalive.active(mState, now)) {
+            releaseKeepaliveWakeLock();
+            return;
+        }
+        if (mKeepalive.timedOut(mState, now)) {
+            mState.onKeepaliveSuspect(mState.generation(), now);
+            logKeepalive(IwlanKeepaliveState.Event.SUSPECT);
+            releaseKeepaliveWakeLock();
+            return;
+        }
+        int sequence = mKeepalive.beginPing(mState, now);
+        if (sequence == 0) return;
+        mKeepaliveWakeLock.acquire(mKeepalive.expectsPong()
+                ? IwlanKeepaliveState.PONG_TIMEOUT_MS : IwlanKeepaliveState.DISCOVERY_WAKELOCK_MS);
+        if (!mStack.sendKeepalive(sequence)) {
+            handleKeepalive(mState.generation(), sequence, IwlanKeepaliveState.NO_FLOW);
+        }
+    }
+
+    private void handleKeepalive(int generation, int sequence, int event) {
+        long now = SystemClock.elapsedRealtime();
+        if (!mState.isCurrent(generation) || !isIwlanIface(mLastBoundIface)
+                || !mKeepalive.active(mState, now)) return;
+        if (event == IwlanKeepaliveState.SENT && mKeepalive.sent(generation, sequence, now)) {
+            logKeepalive(IwlanKeepaliveState.Event.PING_SENT);
+        } else if (event == IwlanKeepaliveState.PONG && mKeepalive.pong(generation, sequence, now)) {
+            mState.onKeepalivePong(generation, now);
+            mFallback.onPathProven();
+            logKeepalive(IwlanKeepaliveState.Event.PONG_RECEIVED);
+            releaseKeepaliveWakeLock();
+        } else if (event == IwlanKeepaliveState.NO_FLOW && mKeepalive.unavailable(generation, sequence)) {
+            mState.onKeepaliveSuspect(generation, now);
+            logKeepalive(IwlanKeepaliveState.Event.FLOW_UNAVAILABLE);
+            releaseKeepaliveWakeLock();
+            checkRegistration("CRLF_FLOW_UNAVAILABLE");
+        }
+        armNextCheck();
+        publishState();
+    }
+
     /** A call that needs the current stack (an MO call waiting for registration does not). */
     private boolean isCallActive() {
         HamelinPortsMmTelFeature feature = mMmTelFeature;
@@ -887,6 +984,8 @@ public class ImsRegistrationController {
                 + " ageS=" + (now - mState.inFlightSentMs()) / 1000);
         logNewSaOutcome("no answer");
         releaseWakeLock("outcome overdue");
+        markIwlanPathDead(RegistrationState.PathEvent.OUTCOME_TIMEOUT, 0);
+        if (isIwlanIface(mLastBoundIface)) onTransportFailure("REGISTER outcome overdue");
         if (op == RegistrationState.Op.REFRESH && mState.isRegistered()
                 && mState.scheduleRetry(now, 0, "refresh retry")) {
             Log.i(TAG, "refresh overdue — retry " + mState.retryCount() + "/"
@@ -918,14 +1017,17 @@ public class ImsRegistrationController {
                 + " remainingS=" + mState.remainingMs(now) / 1000
                 + " lateS=" + Math.max(0, lateMs) / 1000);
         mState.beginRefresh(now);
+        logIwlanPath(RegistrationState.PathEvent.REFRESH_STARTED);
         acquireWakeLock(RefreshPolicy.REFRESH_WAKELOCK_MS, "refresh");
-        boolean sent = mStack.refreshRegister(refreshSecurityClient());
+        boolean sent = mStack.refreshRegister(refreshSecurityClient(), mState.isLivenessRefresh());
         mDiag.onRefresh(sent);
         if (sent) return;
         /* No live registration handle: the binding cannot be renewed in place. */
         Log.w(TAG, "refresh not sent — no live registration handle");
         logNewSaOutcome("not sent");
         releaseWakeLock("refresh not sent");
+        markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);
+        if (isIwlanIface(mLastBoundIface)) onTransportFailure("REGISTER handle unavailable");
         if (!mState.scheduleRetry(now, 0, "refresh retry")) {
             failTerminally(0, "refresh not sent");
         }
@@ -946,9 +1048,7 @@ public class ImsRegistrationController {
         }
         SecurityClientOffer next = current.forReRegistration(new Random());
         mRefreshOffersNewSa = true;
-        Log.i(TAG, "refresh_new_sa: refresh offers a new Security-Client (new SPIs, port-c "
-                + current.portC + " -> " + next.portC + ", port-s " + next.portS
-                + " kept); no new SA installed");
+        Log.i(TAG, "SECURITY_OFFER outcome=REFRESH_EXPERIMENT");
         return next.headerValue();
     }
 
@@ -998,6 +1098,7 @@ public class ImsRegistrationController {
 
     /** Stops the native stack, then releases the SAs and xfrm policies of the last AKA. */
     private void stopStackAndReleaseSa() {
+        releaseKeepaliveWakeLock();
         mStack.stop();
         if (mAkaProvider != null) {
             try { mAkaProvider.close(); } catch (Exception e) {}
@@ -1025,6 +1126,14 @@ public class ImsRegistrationController {
 
     /** Tells the framework (and optionally the modem) unconditionally. */
     private void notifyDeregistered(int reasonCode, int sipCode, boolean notifyModem) {
+        if (isIwlanIface(mLastBoundIface) && isCallActive()) {
+            mDeferredIwlanLossGen = mState.generation();
+            mDeferredIwlanLossReason = reasonCode;
+            mDeferredIwlanLossSipCode = sipCode;
+            mDeferredIwlanLossModem = notifyModem;
+            logIwlanPath(RegistrationState.PathEvent.LOSS_DEFERRED);
+            return;
+        }
         mFrameworkRegistered = false;
         mRegImpl.onDeregistered(new ImsReasonInfo(reasonCode, sipCode));
         if (!notifyModem) return;
@@ -1040,6 +1149,12 @@ public class ImsRegistrationController {
     /** Terminal failure: report it and try again after the long-tail wait. */
     private void failTerminally(int sipCode, String why) {
         long now = SystemClock.elapsedRealtime();
+        if (isIwlanIface(mLastBoundIface) && isCallActive()) {
+            reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, sipCode, true);
+            mState.deferRecoveryForCall(now);
+            logIwlanPath(RegistrationState.PathEvent.RECOVERY_DEFERRED);
+            return;
+        }
         mAssociatedUri = null;
         reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, sipCode, true);
         mState.scheduleLongTail(now);
@@ -1067,6 +1182,9 @@ public class ImsRegistrationController {
             @Override public void onRegistered(String associatedUri) {
                 mHandler.post(() -> handleRegistered(gen, associatedUri));
             }
+            @Override public void onKeepalive(int sequence, int event) {
+                mHandler.post(() -> handleKeepalive(gen, sequence, event));
+            }
             @Override public void onDeregistered(int statusCode, String reason,
                                                  int retryAfterSec, boolean fromWire) {
                 mHandler.post(() -> handleDeregistered(gen, statusCode, reason, retryAfterSec,
@@ -1082,6 +1200,7 @@ public class ImsRegistrationController {
         }
         logNewSaOutcome("200 OK, no re-authentication");
         mFallback.onPathProven();
+        mSecurityRetries.success();
         long now = SystemClock.elapsedRealtime();
         int expires = mReportedExpiresSec > 0 ? mReportedExpiresSec : mRequestedExpiresSec;
         Log.i(TAG, "*** IMS REGISTERED (native) *** gen=" + gen + " expiresS=" + expires);
@@ -1097,7 +1216,11 @@ public class ImsRegistrationController {
         }
         mAssociatedUri = (associatedUri != null && !associatedUri.isEmpty())
                 ? associatedUri : null;
-        mState.onRegistered(now, expires, refreshOverrideSec());
+        mState.onRegistered(now, expires, refreshOverrideSec(), isIwlanIface(mLastBoundIface));
+        releaseKeepaliveWakeLock();
+        mKeepalive.registered(gen, isIwlanIface(mLastBoundIface), now);
+        mDeferredIwlanLossGen = -1;
+        logIwlanPath(RegistrationState.PathEvent.REGISTER_OK);
         releaseWakeLock("200 OK");
         mDiag.onRegistered(expires);
         mFrameworkRegistered = true;
@@ -1126,18 +1249,46 @@ public class ImsRegistrationController {
             return;
         }
         long now = SystemClock.elapsedRealtime();
+        if (IwlanFallbackTracker.isLocalTransportFailure(statusCode, fromWire)
+                && mState.isDuplicateLocalFailure(gen, isIwlanIface(mLastBoundIface))) {
+            logIwlanPath(RegistrationState.PathEvent.DUPLICATE_FAILURE);
+            return;
+        }
         Log.w(TAG, "REGISTER failed/removed: " + statusCode + " " + LogPrivacy.mask(reason)
                 + " retryAfter=" + retryAfterSec + " fromWire=" + fromWire + " gen=" + gen);
         if (IwlanFallbackTracker.isLocalTransportFailure(statusCode, fromWire)) {
+            markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, statusCode);
             onTransportFailure("local REGISTER " + statusCode);
         } else if (fromWire) {
             mFallback.onPathProven();
+            if (mState.onPathResponse(gen, now)) logIwlanPath(RegistrationState.PathEvent.NETWORK_RESPONSE);
+        }
+        if (fromWire && mState.onLivenessResponse(gen, now, retryAfterSec)) {
+            releaseWakeLock("liveness response");
+            armNextCheck();
+            publishState();
+            return;
         }
         mDiag.onDeregistered(statusCode, reason);
         logNewSaOutcome(statusCode == 401
                 ? "401, the network re-authenticates (the one-AKA guard refuses; a fresh"
                         + " registration follows)"
                 : statusCode + " " + reason);
+        if(statusCode==401 && "SECURITY_SERVER_INVALID".equals(reason) && !isCallActive()) {
+            long delay=mSecurityRetries.next(now,retryAfterSec);
+            if(delay>=0) {
+                mHandler.removeCallbacksAndMessages(mDelayedRegWork);
+                mState.invalidate();
+                publishSnapshot(now);
+                stopStackAndReleaseSa();
+                reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE,401,false);
+                mState.scheduleSecurityRetry(SystemClock.elapsedRealtime(),delay);
+                releaseWakeLock("security retry");
+                Log.w(TAG,"SECURITY_RETRY outcome=SCHEDULED attempt_count="+mSecurityRetries.attempts());
+                armNextCheck();publishState();return;
+            }
+            Log.w(TAG,"SECURITY_RETRY outcome=EXHAUSTED attempt_count="+mSecurityRetries.attempts());
+        }
         boolean wasRefresh = mState.inFlight() == RegistrationState.Op.REFRESH;
         releaseWakeLock("final response " + statusCode);
 
@@ -1163,7 +1314,8 @@ public class ImsRegistrationController {
         /* P-CSCF failover on timeout: the PDN carries up to three P-CSCFs
          * (TS 23.228 §5.1.1). Other codes would repeat on any of them. */
         List<InetAddress> pcscfs = mPcscfs;
-        if (statusCode == 408 && pcscfs != null && mPcscfAttempt + 1 < pcscfs.size()) {
+        if (statusCode == 408 && pcscfs != null && mPcscfAttempt + 1 < pcscfs.size()
+                && (!isIwlanIface(mLastBoundIface) || !isCallActive())) {
             final int next = mPcscfAttempt + 1;
             /* A pending IWLAN fallback report holds the failover until it
              * resolves; the swap to cellular drops it with the generation.
@@ -1178,6 +1330,12 @@ public class ImsRegistrationController {
             acquireWakeLock(RefreshPolicy.FRESH_WAKELOCK_MS, "P-CSCF failover");
             mHandler.postDelayed(() -> {
                 if (!mState.isCurrent(failoverGen) || !mState.isRunning()) return;
+                if (isIwlanIface(mLastBoundIface) && isCallActive()) {
+                    failTerminally(statusCode, "P-CSCF failover held by active call");
+                    armNextCheck();
+                    publishState();
+                    return;
+                }
                 mPcscfAttempt = next;
                 startFreshRegistration("pcscf-failover");
                 armNextCheck();
@@ -1200,6 +1358,13 @@ public class ImsRegistrationController {
     private void armNextCheck() {
         long now = SystemClock.elapsedRealtime();
         RefreshPolicy.Window w = RefreshPolicy.nextCheck(mState, now);
+        long keepaliveAt = isIwlanIface(mLastBoundIface) ? mKeepalive.nextCheckMs(mState, now) : -1;
+        if (keepaliveAt >= 0 && (w == null || keepaliveAt < w.startMs)) {
+            mAlarmManager.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    keepaliveAt, 0, CHECK_ALARM_TAG, mCheckAlarm, mHandler);
+            mDiag.mNextCheckElapsedMs = keepaliveAt;
+            return;
+        }
         if (w == null) {
             mAlarmManager.cancel(mCheckAlarm);
             mDiag.mNextCheckElapsedMs = -1;
@@ -1207,8 +1372,12 @@ public class ImsRegistrationController {
         }
         /* UID 1000 alarms are exempt from Doze deferral and from the
          * minimum window, so the window is honoured as given. */
+        long windowMs = w.lengthMs;
+        if (keepaliveAt >= 0) {
+            windowMs = Math.min(windowMs, Math.max(0, keepaliveAt - w.startMs));
+        }
         mAlarmManager.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                w.startMs, w.lengthMs, CHECK_ALARM_TAG, mCheckAlarm, mHandler);
+                w.startMs, windowMs, CHECK_ALARM_TAG, mCheckAlarm, mHandler);
         mDiag.mNextCheckElapsedMs = w.startMs;
     }
 
@@ -1289,8 +1458,8 @@ public class ImsRegistrationController {
                 + " (#" + (pcscfIdx + 1) + "/" + pcscfs.size() + ")");
         /* UE IPsec offer (TS 33.203 §7.2.1); a refresh offers new
          * parameters relative to it. */
-        SecurityClientOffer ueSec = SecurityClientOffer.initial(new Random());
-        mSecurityOffer = ueSec;
+        SecurityClientOffer previousOffer = mSecurityOffer;
+        SecurityClientOffer ueSec = SecurityClientOffer.fresh(new java.security.SecureRandom(),previousOffer);
 
         /* The source address the IMS PDN gives a socket to the P-CSCF. */
         String localIp;
@@ -1314,6 +1483,7 @@ public class ImsRegistrationController {
                 }
             }
             if (IwlanFallbackTracker.isTransportFailure(result)) {
+                markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);
                 onTransportFailure("P-CSCF probe " + result);
             } else if (IwlanFallbackTracker.provesPath(result)) {
                 mFallback.onPathProven();
@@ -1323,6 +1493,16 @@ public class ImsRegistrationController {
         mFallback.onPathProven();
         Log.i(TAG, "local IMS PDN address = " + LogPrivacy.mask(localIp));
 
+        IpsecHelper.IpsecResult reserved=null;
+        try {
+            reserved=IpsecHelper.reserveInbound(mContext,localAddr,previousOffer);
+            ueSec=ueSec.withReservedSpis(reserved.inSpi.getSpi(),reserved.inSpiS.getSpi());
+            mSecurityOffer=ueSec;
+            mAkaProvider=new HamelinPortsAkaProviderImpl(mContext,mSlotId,ueSec,pcscf,localAddr,localIp,reserved);
+        } catch(Exception e) {
+            if(reserved!=null)reserved.close();
+            Log.w(TAG,"SECURITY_OFFER outcome=RESERVATION_FAILED");return false;
+        }
         String securityClient = ueSec.headerValue();
 
         String impi = creds.imsi + "@" + creds.domain;
@@ -1339,10 +1519,9 @@ public class ImsRegistrationController {
             Log.e(TAG, "addSipTransports failed");
             return false;
         }
-        mAkaProvider = new HamelinPortsAkaProviderImpl(
-                mContext, mSlotId, ueSec, pcscf, localAddr, localIp);
         mStack.setAkaProvider(mAkaProvider);
         mReportedExpiresSec = 0;
+        mStack.configureIwlanKeepalive(isIwlanIface(mLastBoundIface));
         mStack.setRegistrationListener(newRegistrationListener(gen));
 
         String pcscfHost = stripScope(pcscf.getHostAddress());

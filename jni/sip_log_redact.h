@@ -28,6 +28,8 @@ inline std::string scrubIdentities(const std::string& in) {
     std::string safe = std::regex_replace(in, imei, "urn:gsma:imei:*");
     safe = std::regex_replace(safe, ipv6, "[ip]");
     safe = std::regex_replace(safe, ipv4, "[ip]");
+    static const std::regex securityParameters("\\b(spi-[cs]|port-[cs])[ \\t]*=[ \\t]*[^;, \\t\\r\\n]+",std::regex::icase);
+    safe=std::regex_replace(safe,securityParameters,"$1=<redacted>");
     std::string lower = safe;
     for (char& c : lower) c = std::tolower(static_cast<unsigned char>(c));
     std::string out;

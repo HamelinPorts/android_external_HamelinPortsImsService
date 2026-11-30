@@ -47,6 +47,7 @@ struct ListenerMethodIds {
     jmethodID registered = nullptr;
     jmethodID deregistered = nullptr;
     jmethodID expiresReported = nullptr;
+    jmethodID keepalive = nullptr;
     /* org.hamelinports.ims.sip.AkaProvider */
     jmethodID authChallenge = nullptr;
 };

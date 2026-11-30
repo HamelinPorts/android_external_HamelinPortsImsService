@@ -26,6 +26,11 @@ public interface CallSessionListener {
     void onAnswer(String remoteIp, int remoteRtpPort, int remoteRtcpPort,
                   int payloadType, int clockRate,
                   String codecName, String fmtp);
+    /** Atomic speech and accepted telephone-event metadata from the same exchange. */
+    default void onAnswerWithEvents(String ip, int rtp, int rtcp, int pt, int rate,
+            String codec, String fmtp, int eventPt, int eventRate, int eventMask) {
+        onAnswer(ip, rtp, rtcp, pt, rate, codec, fmtp);
+    }
     /** Companion to {@link #onAnswer} — fires once per incoming SDP
      *  answer that included an {@code m=video} block with port &gt; 0
      *  (i.e. the remote accepted our video offer). Default no-op so

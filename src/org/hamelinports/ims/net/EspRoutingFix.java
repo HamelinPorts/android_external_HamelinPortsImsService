@@ -65,11 +65,10 @@ public final class EspRoutingFix {
                  * and init re-fires the on-property action. */
                 android.os.SystemProperties.set(p + "trigger",
                         String.valueOf(System.currentTimeMillis()));
-                Log.i(TAG, "xfrm 4-policy trigger set: slot=" + slotId + " "
-                        + LogPrivacy.mask(pcscfIpv6) + "[" + pcscfPortC + "/" + pcscfPortS + "] <-> "
-                        + LogPrivacy.mask(localIpv6) + "[" + uePortC + "/" + uePortS + "]");
+                Log.i(TAG, "XFRM_POLICY outcome=INSTALL_REQUESTED count=4");
             } catch (Exception e) {
-                Log.w(TAG, "xfrm policy trigger failed");
+                Log.w(TAG, "XFRM_POLICY outcome=INSTALL_REQUEST_FAILED");
+                throw new IllegalStateException("XFRM_POLICY_INSTALL_FAILED");
             }
         }
     }
@@ -96,8 +95,7 @@ public final class EspRoutingFix {
                 android.os.SystemProperties.set(p + "f_pcscf_ports", Integer.toString(pcscfPortS));
                 android.os.SystemProperties.set(p + "flush",
                         String.valueOf(System.currentTimeMillis()));
-                Log.i(TAG, "xfrm flush trigger set: slot=" + slotId + " ports "
-                        + uePortC + "/" + uePortS);
+                Log.i(TAG, "XFRM_POLICY outcome=DELETE_REQUESTED count=4");
             } catch (Exception e) {
                 Log.w(TAG, "xfrm flush trigger failed" + ": " + LogPrivacy.mask(String.valueOf(e)));
             }

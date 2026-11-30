@@ -45,4 +45,7 @@ public interface RegistrationListener {
      *  the renewal from it. A value of 0 means the response carried no
      *  expires indication; the caller falls back to its requested value. */
     default void onExpiresReported(int expires) {}
+
+    /** Correlated CRLF result: sent=1, pong=2, registered flow unavailable=3. */
+    default void onKeepalive(int sequence, int event) {}
 }
