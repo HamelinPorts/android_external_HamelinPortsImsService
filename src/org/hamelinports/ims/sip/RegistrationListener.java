@@ -58,4 +58,7 @@ public interface RegistrationListener {
     default void onRemoved(int statusCode, boolean fromWire) {
         onDeregistered(0, "removed", 0, fromWire);
     }
+
+    /** Correlated CRLF result: sent=1, pong=2, registered flow unavailable=3. */
+    default void onKeepalive(int sequence, int event) {}
 }

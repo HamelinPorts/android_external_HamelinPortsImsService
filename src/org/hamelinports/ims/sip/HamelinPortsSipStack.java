@@ -66,7 +66,9 @@ public final class HamelinPortsSipStack {
             int expirySec, String instanceId,
             String pcscfHost, int pcscfCleartextPort,
             String securityClient);
-    private static native boolean nativeRefreshRegister(int slotId, String securityClient);
+    private static native void nativeConfigureIwlanKeepalive(int slotId, boolean enabled);
+    private static native boolean nativeSendKeepalive(int slotId, int sequence);
+    private static native boolean nativeRefreshRegister(int slotId, String securityClient, boolean livenessOnly);
     private static native boolean nativeRemoveRegistration(int slotId, String securityClient);
     private static native void    nativeSetCellIdForPani(int slotId, String value);
     private static native void    nativeSetIwlanNodeIdForPani(int slotId, String value);
@@ -426,11 +428,24 @@ public final class HamelinPortsSipStack {
      *  @param securityClient the Security-Client the refresh and later
      *          REGISTERs of this registration offer, or null for the offer
      *          given to {@link #startRegister}
+     *  @param livenessOnly retain the existing lease after any answered failure
      *  @return true if the refresh was queued, false without a live
      *          registration handle. */
-    public boolean refreshRegister(String securityClient) {
+    public void configureIwlanKeepalive(boolean enabled) {
+        if (!sNativeAvailable) return;
+        try { nativeConfigureIwlanKeepalive(mSlotId, enabled); }
+        catch (LinkageError | RuntimeException e) {}
+    }
+
+    public boolean sendKeepalive(int sequence) {
         if (!sNativeAvailable) return false;
-        try { return nativeRefreshRegister(mSlotId, securityClient); }
+        try { return nativeSendKeepalive(mSlotId, sequence); }
+        catch (LinkageError | RuntimeException e) { return false; }
+    }
+
+    public boolean refreshRegister(String securityClient, boolean livenessOnly) {
+        if (!sNativeAvailable) return false;
+        try { return nativeRefreshRegister(mSlotId, securityClient, livenessOnly); }
         catch (UnsatisfiedLinkError e) { return false; }
     }
 

@@ -73,7 +73,7 @@ public final class HamelinPortsAkaProviderImpl
         }
         IntegrityAlgorithm integrity = IntegrityAlgorithm.fromSecAgreeName(alg);
         if (integrity == null) {
-            Log.e(TAG, "AKA: unsupported Security-Server alg " + alg);
+            Log.e(TAG, "AKA: unsupported Security-Server algorithm");
             return null;
         }
         AkaHelper.Challenge ch = new AkaHelper.Challenge();
@@ -116,8 +116,9 @@ public final class HamelinPortsAkaProviderImpl
 
             return new AkaResult(aka.res, aka.ck, aka.ik);
         } catch (Exception e) {
-            Log.e(TAG, "IPsec setup failed, reservation age=" + reservation.reservationAgeMs()
-                    + " ms", e);
+            /* Exception class only: its text may carry addresses. */
+            Log.e(TAG, "IPSEC_SETUP outcome=FAILED reservation_age_ms="
+                    + reservation.reservationAgeMs() + " error=" + e.getClass().getSimpleName());
             close();
             return null;
         }

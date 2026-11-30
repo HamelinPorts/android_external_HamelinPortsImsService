@@ -272,7 +272,7 @@ const Expected kExpected[] = {
     {"org/hamelinports/ims/sip/CallSessionListener", "onConnected", "(ILjava/lang/String;)V", &ListenerMethodIds::callConnected},
     {"org/hamelinports/ims/sip/CallSessionListener", "onTerminated", "(ILjava/lang/String;)V", &ListenerMethodIds::callTerminated},
     {"org/hamelinports/ims/sip/CallSessionListener", "onFailure", "(ILjava/lang/String;)V", &ListenerMethodIds::callFailure},
-    {"org/hamelinports/ims/sip/CallSessionListener", "onAnswer", kAnswer.c_str(), &ListenerMethodIds::callAnswer},
+    {"org/hamelinports/ims/sip/CallSessionListener", "onAnswerWithEvents", "(Ljava/lang/String;IIIILjava/lang/String;Ljava/lang/String;III)V", &ListenerMethodIds::callAnswer},
     {"org/hamelinports/ims/sip/CallSessionListener", "onAnswerVideo", kAnswer.c_str(), &ListenerMethodIds::callAnswerVideo},
     {"org/hamelinports/ims/sip/CallSessionListener", "onModificationResult", "(JII)V", &ListenerMethodIds::callModificationResult},
     {"org/hamelinports/ims/sip/CallSessionListener", "onModificationRecovery", "(JI)V", &ListenerMethodIds::callModificationRecovery},
@@ -292,6 +292,7 @@ const Expected kExpected[] = {
     {"org/hamelinports/ims/sip/RegistrationListener", "onDeregistered", "(ILjava/lang/String;IZ)V", &ListenerMethodIds::deregistered},
     {"org/hamelinports/ims/sip/RegistrationListener", "onExpiresReported", "(I)V", &ListenerMethodIds::expiresReported},
     {"org/hamelinports/ims/sip/RegistrationListener", "onRemoved", "(IZ)V", &ListenerMethodIds::removed},
+    {"org/hamelinports/ims/sip/RegistrationListener", "onKeepalive", "(II)V", &ListenerMethodIds::keepalive},
     {"org/hamelinports/ims/sip/AkaProvider", "onAuthChallenge",
      "([B[BJJIILjava/lang/String;)Lorg/hamelinports/ims/sip/AkaResult;", &ListenerMethodIds::authChallenge},
 };

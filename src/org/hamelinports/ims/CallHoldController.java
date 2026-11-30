@@ -94,6 +94,9 @@ final class CallHoldController {
     CallHoldController(Host host, Object lock) { this.host = host; this.lock = lock; }
     void setAllowed(boolean value) { allowed = value; }
     boolean held() { return held; }
+    boolean canSendDtmf() {
+        return established && !ended && !held && ready() && (direction & 1) != 0;
+    }
     void setSdp(String value) { sdp = origin(value); }
     private String origin(String value) {
         for (String line : value.split("\\r?\\n")) {

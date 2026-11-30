@@ -25,6 +25,11 @@ public final class SerialCallSessionListener implements CallSessionListener {
     public void onAnswer(String ip, int rtp, int rtcp, int pt, int rate, String codec, String fmtp) {
         post(() -> listener.onAnswer(ip, rtp, rtcp, pt, rate, codec, fmtp));
     }
+    public void onAnswerWithEvents(String ip, int rtp, int rtcp, int pt, int rate,
+            String codec, String fmtp, int eventPt, int eventRate, int eventMask) {
+        post(() -> listener.onAnswerWithEvents(ip, rtp, rtcp, pt, rate, codec, fmtp,
+                eventPt, eventRate, eventMask));
+    }
     public void onAnswerVideo(String ip, int rtp, int rtcp, int pt, int rate, String codec, String fmtp) {
         post(() -> listener.onAnswerVideo(ip, rtp, rtcp, pt, rate, codec, fmtp));
     }

@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import argparse,subprocess,tempfile,os,json,resource
+resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+r=Path(__file__).resolve().parents[4];app=r/'packages/apps/HamelinPortsImsService';lib=Path('/tmp/hamelinports-367-dum-host')
+p=argparse.ArgumentParser();p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true');a=p.parse_args()
+native=(app/'jni/hamelinports_ims_jni.cpp').read_text()
+def fragment(s,marker):
+ start=s.index(marker);end=s.index('{',start)+1;depth=1
+ while depth:depth+=(s[end]=='{')-(s[end]=='}');end+=1
+ return s[start:end]
+probe=(app/'tests/host/native/security_server_test.cpp').read_text()
+probe=probe.replace('INSPECT_FUNCTION',fragment(native,'static bool inspectSecurityServer('))
+handler=native[native.index('class HamelinPortsRegHandler'):]
+probe=probe.replace('ON_FAILURE',fragment(handler,'void onFailure(').replace('resip::ClientRegistrationHandle','int').replace(' override',''))
+probe=probe.replace('INSTALL_SECURITY_CALLBACK',fragment(native,'mRegHandler.securityRejected = [this]')+';')
+with tempfile.TemporaryDirectory(prefix='r25-security-server-') as td:
+ t=Path(td);(t/'probe.cpp').write_text(probe)
+ def run():
+  flags=['-fsanitize=address,undefined','-fno-omit-frame-pointer'] if a.sanitize else []
+  command=['g++','-std=c++17','-O1','-g','-DHAVE_CONFIG_H',*flags,'-I'+str(t),'-I'+str(app/'jni'),'-I'+str(lib),'-I'+str(r/'external/resiprocate'),str(t/'probe.cpp')]
+  command += [str(lib/x) for x in ['resip/stack/libresip.a','rutil/librutil.a','rutil/dns/ares/libresipares.a']]+['-lpthread','-ldl','-o',str(t/'test')]
+  s=subprocess.run(command,capture_output=True,text=True);assert s.returncode==0,s.stderr
+  return subprocess.run([str(t/'test')],capture_output=True,text=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=1','UBSAN_OPTIONS':'halt_on_error=1'})
+ s=run();assert s.returncode==0,s.stderr;print(s.stdout,end='')
+ if a.mutants:
+  cases=[
+   ('missing-error-propagation','securityRejected(response)','false'),
+   ('fallback-selection-skipped','|| !inspectSecurityServer(', '|| false && !inspectSecurityServer('),
+   ('cached-error-ignored','mAkaCache.securityServerInvalid || ',''),
+  ]
+  for label,before,after in cases:
+   assert probe.count(before)==1,label
+   (t/'probe.cpp').write_text(probe.replace(before,after))
+   assert run().returncode!=0,label
+  print(json.dumps(dict(result='PASS',mutants_killed=len(cases))))

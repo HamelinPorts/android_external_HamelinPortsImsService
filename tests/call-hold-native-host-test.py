@@ -53,7 +53,7 @@ struct SpyEnv {
     int remotePort = 0, appliedPort = 0;
     std::vector<std::string> events;
     void CallVoidMethod(int, int, int value) { ++count; direction = value; appliedPort = remotePort; events.push_back("direction"); }
-    void CallVoidMethod(int, int method, const char*, int port, int, int, int, const char*, const char*) {
+    void CallVoidMethod(int, int method, const char*, int port, int, int, int, const char*, const char*, int = 0, int = 0, int = 0) {
         events.push_back(method == 3 ? "audio" : "video");
         if (method == 3) remotePort = port;
     }
@@ -543,6 +543,7 @@ def program(text, retry_override=None):
     parts += ['''void deliverCallbacks(CallState* state, bool remote, int direction, const std::string& incoming = "example.invalid") {
         resip::Session session{nullptr}; resip::InviteSessionHandle h{&session};
         auto* env = &spy;
+        struct {int pt=0,rate=0,mask=0;} events;
         int audioPort = 2468, audioRtcpPort = 2469, audioPt = 98, audioRate = 16000;
         int videoPort = 1356, videoRtcpPort = 1357, videoPt = 99, videoRate = 90000;
         std::string audioIp = incoming, audioCodec = "AMR-WB", audioFmtp;

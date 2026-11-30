@@ -10,6 +10,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCES = {name: (ROOT / ('src/org/hamelinports/ims/' + name + '.java')).read_text()
            for name in ['HamelinPortsImsMediaSession', 'HamelinPortsImsMediaVideoSession', 'MediaConfigDifferences']}
 STUBS = {
+'android/os/SystemClock': 'public class SystemClock { public static long now; public static long elapsedRealtime(){return now;} }',
+'android/os/RemoteException': 'public class RemoteException extends Exception {}',
+'android/os/Message': 'public class Message { public Messenger replyTo; public int what; public Object obj; public void sendToTarget(){throw new AssertionError("Binder message has no target");} }',
+'android/os/Messenger': 'public class Messenger { public int replies; public boolean dead; public Message last; public void send(Message m) throws RemoteException {replies++;last=m;if(dead)throw new RemoteException();} }',
 'android/content/Context': 'public class Context {}',
 'android/os/Looper': 'public class Looper { public static Looper getMainLooper(){return null;} }',
 'android/os/Handler': '''public class Handler {
@@ -36,6 +40,7 @@ STUBS = {
  public void onSessionClosed(){}
  public void onModifySessionResponse(VideoConfig c,int result){} }''',
 'android/telephony/imsmedia/ImsAudioSession': '''public class ImsAudioSession extends ImsMediaSession {
+ public int dtmfCount,dtmfDuration; public char dtmfDigit; public boolean throwDtmf; public void sendDtmf(char c,int duration){if(throwDtmf)throw new IllegalStateException();dtmfCount++;dtmfDigit=c;dtmfDuration=duration;}
  public boolean throwModify; public java.util.List<AudioConfig> sent=new java.util.ArrayList<>(); public void modifySession(AudioConfig c){if(throwModify)throw new IllegalStateException();sent.add(c);}
  public void setMediaQualityThreshold(MediaQualityThreshold t){} }''',
 'android/telephony/imsmedia/ImsVideoSession': '''public class ImsVideoSession extends ImsMediaSession {

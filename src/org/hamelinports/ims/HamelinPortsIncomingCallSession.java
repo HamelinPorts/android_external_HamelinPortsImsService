@@ -56,6 +56,12 @@ import java.net.InetSocketAddress;
  */
 public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase implements org.hamelinports.ims.call.CallCoordinator.Session {
     private static final String TAG = HamelinPortsImsService.TAG;
+    /** Stage 1: a tap submits one finite event; holding does not extend it. */
+    @Override public synchronized void startDtmf(char digit) { sendDtmf(digit, null); }
+    @Override public synchronized void sendDtmf(char digit, android.os.Message result) {
+        DtmfSend.send(digit, result, mHold.canSendDtmf(), mImsMedia);
+    }
+
     private org.hamelinports.ims.call.CallCoordinator mCoordinator;
     private int mNegotiatedVideoDirection;
     private boolean mNativeBound;
@@ -73,6 +79,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase impl
             if (mImsMedia == null) { result.accept(false); return; }
             int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
             mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setDtmfEventMask(org.hamelinports.ims.call.SdpNegotiation.telephoneEventMask(mHold.sdp()));
             mImsMedia.setDirection(direction, success -> {
                 if (success && mImsMediaVideo != null) mImsMediaVideo.setDirection(direction & mNegotiatedVideoDirection, result);
                 else result.accept(success);
@@ -89,6 +96,7 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase impl
             };
             int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
             mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setDtmfEventMask(org.hamelinports.ims.call.SdpNegotiation.telephoneEventMask(mHold.sdp()));
             mImsMedia.setInitialDirection(direction, completed);
             if (mImsMediaVideo != null) mImsMediaVideo.setInitialDirection(direction & mNegotiatedVideoDirection, completed);
         }
@@ -474,12 +482,9 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase impl
         if (bindAddr == null) {
             throw new IllegalStateException("no IMS-PDN global IPv6 for MT RTP bind");
         }
-        mRtpSocket = new DatagramSocket(new InetSocketAddress(bindAddr, 0));
-        mRtcpSocket = new DatagramSocket(new InetSocketAddress(bindAddr, 0));
-        if (imsNet != null) {
-            imsNet.bindSocket(mRtpSocket);
-            imsNet.bindSocket(mRtcpSocket);
-        }
+        AudioSocketPair audioPair = AudioSocketPair.allocate(imsNet, bindAddr);
+        mRtpSocket = audioPair.rtp;
+        mRtcpSocket = audioPair.rtcp;
         mRtpPort = mRtpSocket.getLocalPort();
         mRtcpPort = mRtcpSocket.getLocalPort();
         String localIp = stripScope(bindAddr.getHostAddress());
@@ -514,6 +519,16 @@ public class HamelinPortsIncomingCallSession extends ImsCallSessionImplBase impl
             @Override public void onNegotiatedVideoDirection(int direction) { mNegotiatedVideoDirection = direction & 3; startDeferredMediaIfReady(); }
             @Override public void onSessionFrozen(long generation) { mHold.frozenAcknowledged(generation); }
             @Override public void onProvisional(int code, String reason) { /* MT doesn't receive these */ }
+            @Override public void onAnswerWithEvents(String remoteIp, int remoteRtpPort,
+                    int remoteRtcpPort, int pt, int clockRate, String codecName, String fmtp,
+                    int eventPt, int eventRate, int eventMask) {
+                if (mCall.isTerminated()) return;
+                onAnswer(remoteIp, remoteRtpPort, remoteRtcpPort, pt, clockRate, codecName, fmtp);
+                if (mHold.sdp() != null) mHold.setSdp(
+                        org.hamelinports.ims.call.SdpNegotiation.withTelephoneEvent(
+                                mHold.sdp(), eventPt, eventRate, eventMask));
+                if (mImsMedia != null) mImsMedia.setDtmfEventMask(eventMask);
+            }
             @Override public void onAnswer(String remoteIp, int remoteRtpPort,
                                            int remoteRtcpPort, int pt,
                                            int clockRate, String codecName,

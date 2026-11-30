@@ -72,8 +72,24 @@ public final class HamelinPortsImsMediaSession {
     private ImsMediaManager mClosingManager;
     private Runnable mRetirementDeadline;
     private boolean mRetirementFailed;
-    private int mDtmfPayload = 97;
-    private int mDtmfClockRate = 16000;
+    private int mDtmfPayload;
+    private int mDtmfClockRate;
+    private int mDtmfEventMask;
+
+    public synchronized void setDtmfEventMask(int mask) { mDtmfEventMask = mask & 0xfff; }
+
+    /** Submit one finite event to the existing RTP graph; never save it for a later graph. */
+    public synchronized boolean sendDtmf(char digit) {
+        int event = DtmfSend.event(digit);
+        if (event < 0 || (mDtmfEventMask & (1 << event)) == 0 || mDtmfPayload == 0
+                || !mStartRequested || mSession == null || mConfig == null
+                || mClosingManager != null || mUsageExpired || mDirectionUncertain
+                || mModifyInFlight || mDirectionResult != null
+                || (mDesiredDirection & RtpConfig.MEDIA_DIRECTION_SEND_ONLY) == 0
+                ) return false;
+        try { mSession.sendDtmf(digit, 100); return true; }
+        catch (RuntimeException e) { return false; }
+    }
 
     public synchronized void setDtmfConfiguration(int payload, int clockRate) {
         mDtmfPayload = payload;
@@ -491,5 +507,25 @@ public final class HamelinPortsImsMediaSession {
             }
         }
         return modes;
+    }
+}
+
+/** Finite twelve-key submission only. Completion does not prove remote receipt. */
+final class DtmfSend {
+    static int event(char digit) {
+        if (digit >= '0' && digit <= '9') return digit - '0';
+        return digit == '*' ? 10 : digit == '#' ? 11 : -1;
+    }
+    static void send(char digit, android.os.Message result, boolean available,
+            HamelinPortsImsMediaSession media) {
+        try {
+            if (available && media != null && event(digit) >= 0) media.sendDtmf(digit);
+        } finally {
+            // Messages cross Binder and may not have a local Handler target.
+            if (result != null && result.replyTo != null) {
+                try { result.replyTo.send(result); }
+                catch (android.os.RemoteException ignored) { }
+            }
+        }
     }
 }

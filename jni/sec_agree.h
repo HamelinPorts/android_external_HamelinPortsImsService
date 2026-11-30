@@ -194,18 +194,18 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
             continue;
         }
         if (m.name != "ipsec-3gpp") {
-            skip(i, "mechanism " + m.name);
+            skip(i, "unsupported mechanism");
             continue;
         }
         const std::string* prot = m.param("prot");
         if (prot && lower(*prot) != "esp") {
-            skip(i, "prot " + *prot);
+            skip(i, "unsupported protocol");
             continue;
         }
         /* TS 33.203 §7.1: transport mode, the default if mod is absent. */
         const std::string* mod = m.param("mod");
         if (mod && lower(*mod) != "trans") {
-            skip(i, "mod " + *mod);
+            skip(i, "unsupported mode");
             continue;
         }
         const std::string* algP = m.param("alg");
@@ -224,7 +224,7 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
             }
         }
         if (!ours) {
-            skip(i, "alg " + alg + " ealg " + ealg + " not offered");
+            skip(i, "algorithm pair not offered");
             continue;
         }
         const std::string* spiC = m.param("spi-c");
@@ -232,7 +232,7 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
         const std::string* portC = m.param("port-c");
         const std::string* portS = m.param("port-s");
         if (!spiC || !spiS || !portC || !portS) {
-            skip(i, "alg " + alg + " without spi-c/spi-s/port-c/port-s");
+            skip(i, "missing SPI or port");
             continue;
         }
         uint64_t vSpiC, vSpiS, vPortC, vPortS;
@@ -240,7 +240,7 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
             !parseDecimal(*spiS, kMinSpi, UINT32_MAX, &vSpiS) ||
             !parseDecimal(*portC, 1, UINT16_MAX, &vPortC) ||
             !parseDecimal(*portS, 1, UINT16_MAX, &vPortS)) {
-            skip(i, "alg " + alg + " with an invalid SPI or port");
+            skip(i, "invalid SPI or port");
             continue;
         }
         if (vSpiC == vSpiS) {
@@ -263,7 +263,7 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
         const std::string* qP = m.param("q");
         const int q = qP ? parseQValue(*qP) : -1;
         if (found && q <= bestQ) {
-            skip(i, "alg " + alg + " ranks below #" + std::to_string(choice->index));
+            skip(i, "ranks below #" + std::to_string(choice->index));
             continue;
         }
         if (found && notes) {

@@ -52,6 +52,7 @@ STUBS = {
  public static final int CAPABILITY_TYPE_VOICE=1,CAPABILITY_TYPE_SMS=2,CAPABILITY_TYPE_VIDEO=4; public void addCapabilities(int c){} } }''',
 'org/hamelinports/ims/HamelinPortsImsService': 'public class HamelinPortsImsService { public static String TAG=""; }',
 'org/hamelinports/ims/ImsRegistrationController': '''public class ImsRegistrationController {
+ public void onCallEnded(){}
  final Stack sip=new Stack(); public Stack stack(){return sip;} public void setImsEnabled(boolean b,String s){}
  public static class Stack { public int rejects; public void rejectIncomingCall(String id,int status){rejects++;}
  public void setIncomingCallListener(Object l){} public void clearIncomingCallListenerIfSelf(Object l){} } }''',

@@ -37,6 +37,12 @@ import java.net.InetSocketAddress;
  */
 public class HamelinPortsCallSession extends ImsCallSessionImplBase implements org.hamelinports.ims.call.CallCoordinator.Session {
     private static final String TAG = HamelinPortsImsService.TAG;
+    /** Stage 1: a tap submits one finite event; holding does not extend it. */
+    @Override public synchronized void startDtmf(char digit) { sendDtmf(digit, null); }
+    @Override public synchronized void sendDtmf(char digit, android.os.Message result) {
+        DtmfSend.send(digit, result, mHold.canSendDtmf(), mImsMedia);
+    }
+
     private org.hamelinports.ims.call.CallCoordinator mCoordinator;
     private int mNegotiatedVideoDirection;
     private boolean mVideoNeedsInitial;
@@ -59,6 +65,7 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase implements o
             if (mImsMedia == null) { result.accept(false); return; }
             int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
             mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setDtmfEventMask(org.hamelinports.ims.call.SdpNegotiation.telephoneEventMask(mHold.sdp()));
             mImsMedia.setDirection(direction, success -> {
                 if (success) applyVideoDirection(direction, result);
                 else result.accept(false);
@@ -75,6 +82,7 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase implements o
             };
             int[] dtmf = org.hamelinports.ims.call.SdpNegotiation.telephoneEvent(mHold.sdp());
             mImsMedia.setDtmfConfiguration(dtmf[0], dtmf[1]);
+            mImsMedia.setDtmfEventMask(org.hamelinports.ims.call.SdpNegotiation.telephoneEventMask(mHold.sdp()));
             mImsMedia.setInitialDirection(direction, completed);
             if (mImsMediaVideo != null) mImsMediaVideo.setInitialDirection(direction & mNegotiatedVideoDirection, completed);
         }
@@ -644,12 +652,9 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase implements o
             }
             return;
         }
-        mRtpSocket = new DatagramSocket(new InetSocketAddress(bindAddr, 0));
-        mRtcpSocket = new DatagramSocket(new InetSocketAddress(bindAddr, 0));
-        if (imsNet != null) {
-            imsNet.bindSocket(mRtpSocket);
-            imsNet.bindSocket(mRtcpSocket);
-        }
+        AudioSocketPair audioPair = AudioSocketPair.allocate(imsNet, bindAddr);
+        mRtpSocket = audioPair.rtp;
+        mRtcpSocket = audioPair.rtcp;
         mRtpPort = mRtpSocket.getLocalPort();
         mRtcpPort = mRtcpSocket.getLocalPort();
         Log.i(TAG, "RTP/RTCP ports allocated");
@@ -717,6 +722,16 @@ public class HamelinPortsCallSession extends ImsCallSessionImplBase implements o
                         mListener.callSessionProgressing(new ImsStreamMediaProfile());
                     }
                 }
+            }
+            @Override public void onAnswerWithEvents(String remoteIp, int remoteRtpPort,
+                    int remoteRtcpPort, int pt, int clockRate, String codecName, String fmtp,
+                    int eventPt, int eventRate, int eventMask) {
+                if (mTerminated.get() || mTerminalReported.get()) return;
+                onAnswer(remoteIp, remoteRtpPort, remoteRtcpPort, pt, clockRate, codecName, fmtp);
+                if (mHold.sdp() != null) mHold.setSdp(
+                        org.hamelinports.ims.call.SdpNegotiation.withTelephoneEvent(
+                                mHold.sdp(), eventPt, eventRate, eventMask));
+                if (mImsMedia != null) mImsMedia.setDtmfEventMask(eventMask);
             }
             @Override public void onAnswer(String remoteIp, int remoteRtpPort,
                                            int remoteRtcpPort,

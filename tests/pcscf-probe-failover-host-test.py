@@ -58,10 +58,12 @@ public class PcscfProbe {
  }
  static class Network {int binds;long getNetworkHandle(){return 42;}void bindSocket(Socket socket){binds++;}}
  static class SipClient {static class Credentials {String imsi="synthetic",domain="example.invalid",imeiUrn="synthetic";}}
- static class SecurityClientOffer {int portC=40000,portS=40001;static SecurityClientOffer initial(Random r){return new SecurityClientOffer();}String headerValue(){return "synthetic-security";}}
- static class HamelinPortsAkaProviderImpl {HamelinPortsAkaProviderImpl(Object c,int slot,SecurityClientOffer s,InetAddress p,InetAddress a,String ip){}}
+ static class SecurityClientOffer {int portC=40000,portS=40001;static SecurityClientOffer fresh(Random r,SecurityClientOffer prev){return new SecurityClientOffer();} SecurityClientOffer withReservedSpis(int c,int s){return this;}String headerValue(){return "synthetic-security";}}
+ static class HamelinPortsAkaProviderImpl {HamelinPortsAkaProviderImpl(Object c,int slot,SecurityClientOffer s,InetAddress p,InetAddress a,String ip,IpsecHelper.IpsecResult reserved){}}
+ static class IpsecHelper {static class Spi {int getSpi(){return 50000;}}static class IpsecResult {Spi inSpi=new Spi(),inSpiS=new Spi();void close(){}}static IpsecResult reserveInbound(Object c,InetAddress a,SecurityClientOffer p){return new IpsecResult();}}
  static class Stack {
   int starts,transports,registers;
+  void configureIwlanKeepalive(boolean enabled){}
   boolean start(long handle){starts++;return true;}boolean addSipTransports(String ip,int c,int s){transports++;return true;}
   void setAkaProvider(Object provider){}void setRegistrationListener(Object listener){}
   boolean startRegister(String i,String u,String d,int e,String urn,String p,int port,String sec){registers++;return true;}
@@ -75,8 +77,9 @@ public class PcscfProbe {
  SecurityClientOffer mSecurityOffer;Stack mStack=new Stack();Object mContext=new Object();int mSlotId;
  HamelinPortsAkaProviderImpl mAkaProvider;int mReportedExpiresSec,mRequestedExpiresSec;
  State mState=new State();Handler mHandler=new Handler();Object mFallbackExpiry=new Object();
- int reports,reason,watchdogCancels;
+ int reports,reason,watchdogCancels,pathFailures;
  boolean isCallActive(){return callActive;}void cancelImsPdnWatchdog(){watchdogCancels++;}
+ void markIwlanPathDead(RegistrationState.PathEvent event,int code){if(isIwlanIface(mLastBoundIface))pathFailures++;}
  void notifyDeregistered(int value,int extra,boolean force){reports++;reason=value;if(resetOnReport)mPcscfAttempt=0;}
  void checkRegistration(String trigger){throw new AssertionError("unexpected alarm execution");}
  Object newRegistrationListener(int gen){return new Object();}
@@ -113,7 +116,7 @@ public class PcscfProbe {
    check(Log.lines.stream().noneMatch(s->s.contains(": switch ")),"single P-CSCF must not log a switch");privacy(p);
   }
   clean();p=new PcscfProbe(3);p.mLastBoundIface="ipsec-test";
-  p.attempt(TIMED_OUT);check(p.mFallback.failures()==1&&p.reports==0,"timeout must still count toward IWLAN fallback");
+  p.attempt(TIMED_OUT);check(p.pathFailures==1,"probe timeout must invalidate IWLAN path");check(p.mFallback.failures()==1&&p.reports==0,"timeout must still count toward IWLAN fallback");
   SystemClock.now+=60000;p.attempt(UNREACHABLE);
   check(p.reports==1&&p.reason==1402&&p.mFallback.isPending(SystemClock.now),"second transport failure must preserve 1402 handover");
   check(p.mState.until==SystemClock.now+IwlanFallbackTracker.PENDING_MS&&p.watchdogCancels==1&&p.mHandler.jobs==1,"fallback must retain retry hold/watchdog/alarm behavior");
@@ -142,6 +145,7 @@ markers = ('private boolean attemptRegistration(', 'private static IwlanFallback
            'private static String stripScope(', 'private static boolean isIwlanIface(',
            'private void onTransportFailure(', 'private void reportIwlanFallback(')
 mutations = {
+    'probe-health-omitted': ('markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);\n                onTransportFailure("P-CSCF probe " + result);', 'onTransportFailure("P-CSCF probe " + result);', 'probe timeout must invalidate'),
     'advance-omitted': ('mPcscfAttempt = (mPcscfAttempt + 1) % pcscfs.size();', '', 'timeout must advance'),
     'wrap-omitted': ('(mPcscfAttempt + 1) % pcscfs.size()', 'Math.min(mPcscfAttempt + 1, pcscfs.size() - 1)', 'rotation must wrap'),
     'refused-omitted': ('|| result == IwlanFallbackTracker.ProbeResult.REFUSED', '', 'rotation must wrap'),
@@ -162,7 +166,7 @@ for case in ['production'] + list(mutations):
             'android/os/SystemClock.java': 'package android.os; public class SystemClock {public static long now;public static long elapsedRealtime(){return now;}public static long uptimeMillis(){return now;}}',
             'android/os/SystemProperties.java': 'package android.os;public class SystemProperties {public static String policy="600";public static String get(String key){return policy;}public static int getInt(String key,int fallback){return fallback;}}',
         }
-        for name in ('reg/AttemptReadiness', 'reg/IwlanFallbackTracker', 'config/IwlanFallbackPolicy', 'LogPrivacy'):
+        for name in ('reg/AttemptReadiness', 'reg/IwlanFallbackTracker', 'reg/RegistrationState', 'reg/RegistrationSnapshot', 'reg/OutgoingGate', 'reg/RefreshPolicy', 'config/IwlanFallbackPolicy', 'LogPrivacy'):
             files['org/hamelinports/ims/' + name + '.java'] = (APP / ('src/org/hamelinports/ims/' + name + '.java')).read_text()
         for name, text in files.items():
             path = work / name
