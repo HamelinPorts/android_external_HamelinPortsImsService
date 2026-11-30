@@ -5,6 +5,7 @@ import android.util.Log;
 
 import org.hamelinports.ims.auth.AkaHelper;
 import org.hamelinports.ims.net.EspRoutingFix;
+import org.hamelinports.ims.net.IntegrityAlgorithm;
 import org.hamelinports.ims.net.IpsecHelper;
 
 import java.net.InetAddress;
@@ -61,6 +62,11 @@ public final class HamelinPortsAkaProviderImpl
                                      long serverSpiC, long serverSpiS,
                                      int  serverPortC, int serverPortS,
                                      String alg) {
+        IntegrityAlgorithm integrity = IntegrityAlgorithm.fromSecAgreeName(alg);
+        if (integrity == null) {
+            Log.e(TAG, "AKA: unsupported Security-Server alg " + alg);
+            return null;
+        }
         AkaHelper.Challenge ch = new AkaHelper.Challenge();
         ch.rand  = rand;
         ch.autn  = autn;
@@ -83,7 +89,7 @@ public final class HamelinPortsAkaProviderImpl
             mIpsec = IpsecHelper.setupTransportMode(
                     mContext, mLocalAddr, mPcscf,
                     (int) serverSpiS, (int) serverSpiC,
-                    mUeSec.spiC, mUeSec.spiS, aka.ik);
+                    mUeSec.spiC, mUeSec.spiS, integrity, aka.ik);
 
             // Install kernel-wide port-pair xfrm policies (selectors
             // that reference the SAs by SPI — this is what makes the

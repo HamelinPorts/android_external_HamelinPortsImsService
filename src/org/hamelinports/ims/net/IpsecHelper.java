@@ -39,8 +39,8 @@ public final class IpsecHelper {
      *   outbound (UE→P-CSCF): SPI = server's spi-s, key = IK
      *   inbound  (P-CSCF→UE): SPI = UE's spi-s, key = IK
      *
-     * Per 3GPP TS 33.203 §7, integrity key for both SAs is IK (16 bytes).
-     * Algorithm hmac-md5-96, null encryption.
+     * All SAs use the negotiated integrity algorithm with the ESP key
+     * expanded from IK (TS 33.203 Annex I), null encryption.
      *
      * The UE binds to port-s (server port; we use 6100).
      * The P-CSCF sends both responses and new requests (NOTIFY) on the same
@@ -54,16 +54,19 @@ public final class IpsecHelper {
             int serverSpiC,
             int ueSpiC,
             int ueSpiS,
+            IntegrityAlgorithm integrity,
             byte[] ik) throws Exception {
 
         IpSecManager ism = ctx.getSystemService(IpSecManager.class);
         IpsecResult result = new IpsecResult();
 
         /* SPIs only: the integrity key must never reach the log. */
-        Log.i(TAG, "IPsec setup: serverSpiS=" + serverSpiS + " serverSpiC=" + serverSpiC
+        Log.i(TAG, "IPsec setup: alg=" + integrity.secAgreeName
+                + " serverSpiS=" + serverSpiS + " serverSpiC=" + serverSpiC
                 + " ueSpiC=" + ueSpiC + " ueSpiS=" + ueSpiS);
 
-        IpSecAlgorithm auth = new IpSecAlgorithm(IpSecAlgorithm.AUTH_HMAC_MD5, ik, 96);
+        IpSecAlgorithm auth = new IpSecAlgorithm(ipSecName(integrity), integrity.espKey(ik),
+                IntegrityAlgorithm.TRUNCATION_BITS);
 
         // Outbound: UE sends to P-CSCF. P-CSCF allocated spi-s for receiving.
         result.outSpi = ism.allocateSecurityParameterIndex(pcscfAddr, serverSpiS);
@@ -96,6 +99,16 @@ public final class IpsecHelper {
         Log.i(TAG, "IPsec outbound SA #2 (serverSpiC) created: SPI=" + serverSpiC);
 
         return result;
+    }
+
+    private static String ipSecName(IntegrityAlgorithm integrity) {
+        switch (integrity) {
+            case HMAC_MD5_96:
+                return IpSecAlgorithm.AUTH_HMAC_MD5;
+            case HMAC_SHA_1_96:
+                return IpSecAlgorithm.AUTH_HMAC_SHA1;
+        }
+        throw new IllegalArgumentException("unmapped " + integrity);
     }
 
     private IpsecHelper() {}

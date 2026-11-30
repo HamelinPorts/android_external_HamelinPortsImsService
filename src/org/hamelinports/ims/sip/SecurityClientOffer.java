@@ -1,5 +1,7 @@
 package org.hamelinports.ims.sip;
 
+import org.hamelinports.ims.net.IntegrityAlgorithm;
+
 import java.util.Random;
 
 /**
@@ -55,8 +57,9 @@ public final class SecurityClientOffer {
     }
 
     /**
-     * The Security-Client header value. Both algorithms are listed: the
-     * P-CSCF rejects an offer without hmac-md5-96 with 403.
+     * The Security-Client header value: one mechanism per supported integrity
+     * algorithm, null encryption. The P-CSCF rejects an offer without
+     * hmac-md5-96 with 403.
      */
     public String headerValue() {
         String common = "ipsec-3gpp;prot=esp;mod=trans"
@@ -64,7 +67,11 @@ public final class SecurityClientOffer {
                 + ";spi-s=" + spiS
                 + ";port-c=" + portC
                 + ";port-s=" + portS;
-        return common + ";alg=hmac-md5-96;ealg=null, "
-                + common + ";alg=hmac-sha-1-96;ealg=null";
+        StringBuilder value = new StringBuilder();
+        for (IntegrityAlgorithm alg : IntegrityAlgorithm.values()) {
+            if (value.length() > 0) value.append(", ");
+            value.append(common).append(";alg=").append(alg.secAgreeName).append(";ealg=null");
+        }
+        return value.toString();
     }
 }

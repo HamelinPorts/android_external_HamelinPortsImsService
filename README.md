@@ -14,8 +14,8 @@ SIP and the AOSP `android.telephony.imsmedia` framework for RTP/RTCP.
 Working on Samsung Galaxy A51 (Exynos 9611) against o2 Germany /
 Telefónica DE:
 
-- IMS REGISTER over IPsec ESP (3GPP TS 33.203, hmac-md5-96 + null
-  encryption)
+- IMS REGISTER over IPsec ESP (3GPP TS 33.203, hmac-md5-96 or
+  hmac-sha-1-96 + null encryption)
 - AKA-MD5 challenge / response via TelephonyManager
 - MO + MT VoLTE calls with AMR-WB audio (via `imsmedia`)
 - MO + MT SMS over SIP MESSAGE
