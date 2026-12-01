@@ -27,10 +27,13 @@ struct SecMechanism {
     }
 };
 
-/** An integrity/encryption pair the UE offers in Security-Client. */
+/** An integrity/encryption pair the UE offers in Security-Client, with its SPIs. */
 struct EspOffer {
     std::string alg;   /* lower case */
     std::string ealg;  /* lower case; "null" if absent */
+    bool        hasSpis = false;  /* spi-c and spi-s present and valid */
+    uint32_t    spiC = 0;
+    uint32_t    spiS = 0;
 };
 
 /** The Security-Server entry the UE uses for its SAs. */
@@ -127,8 +130,14 @@ inline bool parseMechanism(const std::string& text, SecMechanism* out) {
     return true;
 }
 
-/** The ipsec-3gpp alg/ealg pairs of a Security-Client value. Absent ealg is NULL. */
+/**
+ * The ipsec-3gpp alg/ealg pairs of a Security-Client value, with their SPIs.
+ * Absent ealg is NULL. A pair without valid spi-c/spi-s is kept with
+ * hasSpis false.
+ */
 inline std::vector<EspOffer> offeredEsp(const std::string& securityClient) {
+    using sec_agree_detail::kMinSpi;
+    using sec_agree_detail::parseDecimal;
     std::vector<EspOffer> out;
     for (const std::string& text : splitMechanismList(securityClient)) {
         SecMechanism m;
@@ -136,8 +145,19 @@ inline std::vector<EspOffer> offeredEsp(const std::string& securityClient) {
         const std::string* alg = m.param("alg");
         if (!alg || alg->empty()) continue;
         const std::string* ealg = m.param("ealg");
-        out.push_back({sec_agree_detail::lower(*alg),
-                       ealg ? sec_agree_detail::lower(*ealg) : std::string("null")});
+        EspOffer o;
+        o.alg = sec_agree_detail::lower(*alg);
+        o.ealg = ealg ? sec_agree_detail::lower(*ealg) : std::string("null");
+        const std::string* spiC = m.param("spi-c");
+        const std::string* spiS = m.param("spi-s");
+        uint64_t vSpiC, vSpiS;
+        if (spiC && spiS && parseDecimal(*spiC, kMinSpi, UINT32_MAX, &vSpiC) &&
+            parseDecimal(*spiS, kMinSpi, UINT32_MAX, &vSpiS)) {
+            o.hasSpis = true;
+            o.spiC = static_cast<uint32_t>(vSpiC);
+            o.spiS = static_cast<uint32_t>(vSpiS);
+        }
+        out.push_back(std::move(o));
     }
     return out;
 }
@@ -145,10 +165,13 @@ inline std::vector<EspOffer> offeredEsp(const std::string& securityClient) {
 /**
  * Picks the Security-Server mechanism to build the SAs from: an ipsec-3gpp
  * transport-mode ESP entry whose alg/ealg pair the UE offered and that carries
- * all of spi-c, spi-s, port-c and port-s. Among those the highest q wins (an
- * absent or malformed q ranks lowest), equal q keeps list order. Entries that
- * do not qualify are skipped, never filled with 0, and {@code notes} gets one
- * line per skipped entry. False if no entry qualifies.
+ * all of spi-c, spi-s, port-c and port-s. The two SPIs and the two ports must
+ * differ, and neither SPI may equal one of the UE's (TS 33.203 §7.1: the SPIs
+ * of an SA set are unique); an offer without our own SPIs qualifies nothing.
+ * Among the qualifying entries the highest q wins (an absent or malformed q
+ * ranks lowest), equal q keeps list order. Entries that do not qualify are
+ * skipped, never filled with 0, and {@code notes} gets one line per skipped
+ * entry. False if no entry qualifies.
  */
 inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
                                const std::vector<EspOffer>& offered,
@@ -193,14 +216,14 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
         const std::string alg = lower(*algP);
         const std::string* ealgP = m.param("ealg");
         const std::string ealg = ealgP ? lower(*ealgP) : std::string("null");
-        bool isOffered = false;
+        const EspOffer* ours = nullptr;
         for (const EspOffer& o : offered) {
             if (o.alg == alg && o.ealg == ealg) {
-                isOffered = true;
+                ours = &o;
                 break;
             }
         }
-        if (!isOffered) {
+        if (!ours) {
             skip(i, "alg " + alg + " ealg " + ealg + " not offered");
             continue;
         }
@@ -218,6 +241,23 @@ inline bool chooseEspMechanism(const std::vector<std::string>& serverMechanisms,
             !parseDecimal(*portC, 1, UINT16_MAX, &vPortC) ||
             !parseDecimal(*portS, 1, UINT16_MAX, &vPortS)) {
             skip(i, "alg " + alg + " with an invalid SPI or port");
+            continue;
+        }
+        if (vSpiC == vSpiS) {
+            skip(i, "duplicate SPI");
+            continue;
+        }
+        if (vPortC == vPortS) {
+            skip(i, "duplicate port");
+            continue;
+        }
+        if (!ours->hasSpis) {
+            skip(i, "UE SPIs unknown");
+            continue;
+        }
+        if (vSpiC == ours->spiC || vSpiC == ours->spiS || vSpiS == ours->spiC ||
+            vSpiS == ours->spiS) {
+            skip(i, "SPI collides with the UE's");
             continue;
         }
         const std::string* qP = m.param("q");

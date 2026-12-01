@@ -27,8 +27,8 @@ android_app {
 
 // Host unit tests of the registration policy, slot activation, the IWLAN
 // DPD interval and fallback, the carrier-config push ledger, the PDN
-// watchdog, the Security-Client offer, the ESP integrity key and the MO SMS
-// outcome (pure Java, no device):
+// watchdog, the Security-Client offer, the ESP integrity key, the SA SPI
+// checks and the MO SMS outcome (pure Java, no device):
 //   atest --host HamelinPortsImsPolicyTests
 java_test_host {
     name: "HamelinPortsImsPolicyTests",
@@ -36,6 +36,7 @@ java_test_host {
         "src/org/hamelinports/ims/call/*.java",
         "src/org/hamelinports/ims/config/*.java",
         "src/org/hamelinports/ims/net/IntegrityAlgorithm.java",
+        "src/org/hamelinports/ims/net/SaParameters.java",
         "src/org/hamelinports/ims/reg/*.java",
         "src/org/hamelinports/ims/sip/PendingMoSms.java",
         "src/org/hamelinports/ims/sip/RpError.java",

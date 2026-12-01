@@ -47,10 +47,24 @@ void offerParses() {
     CHECK(o.size() == 2);
     CHECK(o[0].alg == "hmac-md5-96" && o[0].ealg == "null");
     CHECK(o[1].alg == "hmac-sha-1-96" && o[1].ealg == "null");
+    CHECK(o[0].hasSpis && o[0].spiC == 11111u && o[0].spiS == 11112u);
+    CHECK(o[1].hasSpis && o[1].spiC == 11111u && o[1].spiS == 11112u);
     CHECK(offeredEsp("").empty());
     CHECK(offeredEsp("digest;d-alg=md5").empty());
     o = offeredEsp("ipsec-3gpp;alg=HMAC-MD5-96");
     CHECK(o.size() == 1 && o[0].alg == "hmac-md5-96" && o[0].ealg == "null");
+    CHECK(!o[0].hasSpis);
+    o = offeredEsp("ipsec-3gpp;alg=hmac-md5-96;spi-c=4294967294;spi-s=4294967295");
+    CHECK(o.size() == 1 && o[0].hasSpis && o[0].spiC == 4294967294u &&
+          o[0].spiS == 4294967295u);
+    for (const char* bad : {"ipsec-3gpp;alg=hmac-md5-96;spi-c=11111",
+                            "ipsec-3gpp;alg=hmac-md5-96;spi-c=255;spi-s=11112",
+                            "ipsec-3gpp;alg=hmac-md5-96;spi-c=-11111;spi-s=11112",
+                            "ipsec-3gpp;alg=hmac-md5-96;spi-c=4294967296;spi-s=11112",
+                            "ipsec-3gpp;alg=hmac-md5-96;spi-c=x;spi-s=11112"}) {
+        o = offeredEsp(bad);
+        CHECK(o.size() == 1 && !o[0].hasSpis);
+    }
 }
 
 /* One md5 entry with SPIs and ports. */
@@ -91,7 +105,8 @@ void highestQWins() {
     CHECK(c.index == 1 && c.spiC == 2000u);
 
     /* sha-1 not offered: md5 despite the lower q. */
-    CHECK(choose(both, &c, "ipsec-3gpp;prot=esp;alg=hmac-md5-96;ealg=null"));
+    CHECK(choose(both, &c, "ipsec-3gpp;prot=esp;alg=hmac-md5-96;ealg=null;spi-c=11111;"
+                           "spi-s=11112"));
     CHECK(c.index == 0 && c.alg == "hmac-md5-96");
 
     /* Equal q keeps list order; an absent q ranks below any q. */
@@ -156,6 +171,85 @@ void unusableEntriesAreSkipped() {
     CHECK(c.spiC == 4294967295u && c.spiS == 256u && c.portC == 65535 && c.portS == 1);
 }
 
+/* Only the single note of a one-entry list, "" if there is none or several. */
+std::string onlyNote(const std::string& securityServer,
+                     const std::string& offer = kClientOffer) {
+    EspChoice c;
+    std::vector<std::string> notes;
+    chooseEspMechanism(splitMechanismList(securityServer), offeredEsp(offer), &c, &notes);
+    return notes.size() == 1 ? notes[0] : std::string();
+}
+
+/* TS 33.203 §7.1: the SPIs (and ports) of an SA set are unique. */
+void duplicateSpisAndPortsAreSkipped() {
+    EspChoice c;
+    const std::string dupSpi =
+            "ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=1000;port-c=1;port-s=2";
+    const std::string dupPort =
+            "ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=5;port-s=5";
+    CHECK(!choose(dupSpi, &c));
+    CHECK(!choose(dupPort, &c));
+    /* The notes carry no values. */
+    CHECK(onlyNote(dupSpi) == "#0 skipped: duplicate SPI");
+    CHECK(onlyNote(dupPort) == "#0 skipped: duplicate port");
+
+    /* Either server SPI equal to either of the UE's (11111, 11112). */
+    const char* const collide[] = {
+        "ipsec-3gpp;alg=hmac-md5-96;spi-c=11111;spi-s=1001;port-c=1;port-s=2",
+        "ipsec-3gpp;alg=hmac-md5-96;spi-c=11112;spi-s=1001;port-c=1;port-s=2",
+        "ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=11111;port-c=1;port-s=2",
+        "ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=11112;port-c=1;port-s=2",
+        "ipsec-3gpp;alg=hmac-md5-96;spi-c=11112;spi-s=11111;port-c=1;port-s=2",
+    };
+    for (const char* s : collide) {
+        if (choose(s, &c)) fprintf(stderr, "accepted: %s\n", s);
+        CHECK(!choose(s, &c));
+        CHECK(onlyNote(s) == "#0 skipped: SPI collides with the UE's");
+    }
+    /* Ports equal to the UE's are allowed: they live on the other host. */
+    CHECK(choose("ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=7101;port-s=7100",
+                 &c));
+
+    /* A rejected entry first, even with the higher q, lets the valid second one win. */
+    CHECK(choose("ipsec-3gpp;q=0.9;alg=hmac-sha-1-96;spi-c=11111;spi-s=2001;port-c=3;port-s=4,"
+                 "ipsec-3gpp;q=0.1;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=1;port-s=2",
+                 &c));
+    CHECK(c.index == 1 && c.alg == "hmac-md5-96" && c.spiC == 1000u);
+    CHECK(choose("ipsec-3gpp;q=0.9;alg=hmac-sha-1-96;spi-c=2000;spi-s=2000;port-c=3;port-s=4,"
+                 "ipsec-3gpp;q=0.1;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=1;port-s=2",
+                 &c));
+    CHECK(c.index == 1);
+    CHECK(choose("ipsec-3gpp;q=0.9;alg=hmac-sha-1-96;spi-c=2000;spi-s=2001;port-c=4;port-s=4,"
+                 "ipsec-3gpp;q=0.1;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=1;port-s=2",
+                 &c));
+    CHECK(c.index == 1);
+
+    /* SPIs at the top of the unsigned range, on both sides. */
+    const std::string highOffer =
+            "ipsec-3gpp;alg=hmac-md5-96;ealg=null;spi-c=4294967294;spi-s=4294967295";
+    CHECK(!choose("ipsec-3gpp;alg=hmac-md5-96;spi-c=4294967295;spi-s=1001;port-c=1;port-s=2",
+                  &c, highOffer));
+    CHECK(choose("ipsec-3gpp;alg=hmac-md5-96;spi-c=4294967293;spi-s=2147483648;port-c=1;"
+                 "port-s=2", &c, highOffer));
+    CHECK(c.spiC == 4294967293u && c.spiS == 2147483648u);
+}
+
+/* Our own Security-Client without usable SPIs: fail closed. */
+void unknownUeSpisChooseNothing() {
+    const std::string server =
+            "ipsec-3gpp;alg=hmac-md5-96;spi-c=1000;spi-s=1001;port-c=1;port-s=2";
+    EspChoice c;
+    for (const char* offer : {"ipsec-3gpp;alg=hmac-md5-96;ealg=null",
+                              "ipsec-3gpp;alg=hmac-md5-96;ealg=null;spi-c=11111",
+                              "ipsec-3gpp;alg=hmac-md5-96;ealg=null;spi-c=0;spi-s=11112",
+                              "ipsec-3gpp;alg=hmac-md5-96;ealg=null;spi-c=1e4;spi-s=11112"}) {
+        if (choose(server, &c, offer)) fprintf(stderr, "accepted with offer: %s\n", offer);
+        CHECK(!choose(server, &c, offer));
+        CHECK(onlyNote(server, offer) == "#0 skipped: UE SPIs unknown");
+    }
+    CHECK(!choose(server, &c, ""));
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +258,8 @@ int main() {
     twoEntriesOnlyPreferredHasSpis();
     highestQWins();
     unusableEntriesAreSkipped();
+    duplicateSpisAndPortsAreSkipped();
+    unknownUeSpisChooseNothing();
     printf("%d checks, %d failures\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;
 }

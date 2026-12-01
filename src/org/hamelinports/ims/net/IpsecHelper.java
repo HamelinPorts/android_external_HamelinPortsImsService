@@ -56,6 +56,8 @@ public final class IpsecHelper {
             int ueSpiS,
             IntegrityAlgorithm integrity,
             byte[] ik) throws Exception {
+        /* Before any allocation: a bad set must not leave half an SA behind. */
+        SaParameters.validate(serverSpiC, serverSpiS, ueSpiC, ueSpiS);
 
         IpSecManager ism = ctx.getSystemService(IpSecManager.class);
         IpsecResult result = new IpsecResult();
