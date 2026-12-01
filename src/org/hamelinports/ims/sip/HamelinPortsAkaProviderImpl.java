@@ -23,9 +23,10 @@ import java.net.InetAddress;
  *   4. Return AkaResult{res, ck, ik} — native uses RES for digest,
  *      CK/IK aren't used downstream but ride home for symmetry.
  *
- * The IpsecResult is held alive for the lifetime of the provider
- * (== lifetime of the registration cycle) so the kernel SAs stay
- * installed. close() releases them on stop().
+ * The provider owns the inbound SPI reservation from construction and
+ * the SAs built on it for the lifetime of the registration cycle, so the
+ * kernel SAs stay installed. close() releases them on stop(), and on a
+ * failed SA set-up right away.
  */
 public final class HamelinPortsAkaProviderImpl
         implements AkaProvider, AutoCloseable {
@@ -39,6 +40,7 @@ public final class HamelinPortsAkaProviderImpl
     private final InetAddress mLocalAddr;
     private final String   mLocalIp;
     private IpsecHelper.IpsecResult mIpsec;
+    private boolean mRuleAdded;
     /** P-CSCF Security-Server ports of the installed xfrm policies; 0 until installed. */
     private int mPolicyPcscfPortC;
     private int mPolicyPcscfPortS;
@@ -48,13 +50,15 @@ public final class HamelinPortsAkaProviderImpl
                                   SecurityClientOffer ueSec,
                                   InetAddress pcscf,
                                   InetAddress localAddr,
-                                  String localIp) {
+                                  String localIp,
+                                  IpsecHelper.IpsecResult reserved) {
         mContext   = ctx;
         mSlotId    = slotId;
         mUeSec     = ueSec;
         mPcscf     = pcscf;
         mLocalAddr = localAddr;
         mLocalIp   = localIp;
+        mIpsec     = reserved;
     }
 
     @Override
@@ -62,6 +66,11 @@ public final class HamelinPortsAkaProviderImpl
                                      long serverSpiC, long serverSpiS,
                                      int  serverPortC, int serverPortS,
                                      String alg) {
+        final IpsecHelper.IpsecResult reservation = mIpsec;
+        if (reservation == null) {
+            Log.e(TAG, "AKA: no inbound SPI reservation");
+            return null;
+        }
         IntegrityAlgorithm integrity = IntegrityAlgorithm.fromSecAgreeName(alg);
         if (integrity == null) {
             Log.e(TAG, "AKA: unsupported Security-Server alg " + alg);
@@ -86,26 +95,30 @@ public final class HamelinPortsAkaProviderImpl
             // Install kernel SAs (these hold the keys; lifetime tied to
             // the IpsecResult). Must stay alive across the entire
             // registration session — close() releases them on stop().
-            mIpsec = IpsecHelper.setupTransportMode(
+            IpsecHelper.setupTransportMode(
                     mContext, mLocalAddr, mPcscf,
                     (int) serverSpiS, (int) serverSpiC,
-                    mUeSec.spiC, mUeSec.spiS, integrity, aka.ik);
+                    mUeSec.spiC, mUeSec.spiS, aka.ik, integrity, reservation);
 
             // Install kernel-wide port-pair xfrm policies (selectors
             // that reference the SAs by SPI — this is what makes the
             // kernel ESP-wrap reSIProcate's plain TCP traffic).
             String pcscfStr = stripScope(mPcscf.getHostAddress());
+            /* Recorded before each install, so close() also undoes a partial one. */
+            mRuleAdded = true;
             EspRoutingFix.addRule(mLocalIp);
+            mPolicyPcscfPortC = serverPortC;
+            mPolicyPcscfPortS = serverPortS;
             EspRoutingFix.addXfrmPolicy(mSlotId, mLocalIp, pcscfStr,
                     mUeSec.portC, mUeSec.portS,
                     serverPortC, serverPortS,
                     (int) serverSpiC, (int) serverSpiS);
-            mPolicyPcscfPortC = serverPortC;
-            mPolicyPcscfPortS = serverPortS;
 
             return new AkaResult(aka.res, aka.ck, aka.ik);
         } catch (Exception e) {
-            Log.e(TAG, "IPsec setup failed", e);
+            Log.e(TAG, "IPsec setup failed, reservation age=" + reservation.reservationAgeMs()
+                    + " ms", e);
+            close();
             return null;
         }
     }
@@ -116,8 +129,9 @@ public final class HamelinPortsAkaProviderImpl
             try { mIpsec.close(); } catch (Exception ignored) {}
             mIpsec = null;
         }
-        if (mLocalIp != null) {
+        if (mRuleAdded) {
             EspRoutingFix.removeRule(mLocalIp);
+            mRuleAdded = false;
         }
         /* Tear down the four kernel xfrm policies installed at AKA time.
          * Without this, the per-cycle random (uePortC, uePortS) selectors

@@ -3,6 +3,7 @@ package org.hamelinports.ims.sip;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -115,5 +116,40 @@ public class SecurityClientOfferTest {
             offer = offer.forReRegistration(r);
             assertEquals(first.portS, offer.portS);
         }
+    }
+
+    @Test
+    public void reservedSpisReplaceTheDrawnOnesAndKeepThePorts() {
+        SecurityClientOffer drawn = new SecurityClientOffer(20000, 20001, 7301, 7300);
+        SecurityClientOffer reserved = drawn.withReservedSpis(0x12345678, 300);
+        assertEquals(0x12345678, reserved.spiC);
+        assertEquals(300, reserved.spiS);
+        assertEquals(7301, reserved.portC);
+        assertEquals(7300, reserved.portS);
+        assertTrue(reserved.usesSpi(300));
+        assertFalse(reserved.usesSpi(20000));
+        /* Kernel SPIs above 2^31 are negative as an int but valid. */
+        SecurityClientOffer high = drawn.withReservedSpis((int) 0xFFFFFFFEL, Integer.MIN_VALUE);
+        assertEquals((int) 0xFFFFFFFEL, high.spiC);
+        assertEquals(Integer.MIN_VALUE, high.spiS);
+    }
+
+    @Test
+    public void reservedSpisMustBeDistinctAndAtLeast256Unsigned() {
+        SecurityClientOffer drawn = new SecurityClientOffer(20000, 20001, 7301, 7300);
+        int[][] bad = {{0, 300}, {300, 255}, {1, 2}, {300, 300}, {-1, -1}};
+        for (int[] pair : bad) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> drawn.withReservedSpis(pair[0], pair[1]));
+        }
+    }
+
+    @Test
+    public void headerValuePrintsSpisUnsigned() {
+        SecurityClientOffer o = new SecurityClientOffer(20000, 20001, 7301, 7300)
+                .withReservedSpis((int) 0xFFFFFFFEL, Integer.MIN_VALUE);
+        String header = o.headerValue();
+        assertTrue(header, header.contains(";spi-c=4294967294;spi-s=2147483648;"));
+        assertFalse("no negative value", header.contains("=-"));
     }
 }

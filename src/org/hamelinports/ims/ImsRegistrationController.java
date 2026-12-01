@@ -25,6 +25,7 @@ import android.util.Log;
 import org.hamelinports.ims.config.IwlanFallbackPolicy;
 import org.hamelinports.ims.modem.IImsModemBridge;
 import org.hamelinports.ims.modem.ImsModemBridgeFactory;
+import org.hamelinports.ims.net.IpsecHelper;
 import org.hamelinports.ims.reg.AttemptReadiness;
 import org.hamelinports.ims.reg.DeferredRequests;
 import org.hamelinports.ims.reg.ImsPdnWatchdogPolicy;
@@ -1287,10 +1288,9 @@ public class ImsRegistrationController {
         InetAddress pcscf = pcscfs.get(pcscfIdx);
         Log.i(TAG, "Attempting registration via reSIProcate to " + pcscf
                 + " (#" + (pcscfIdx + 1) + "/" + pcscfs.size() + ")");
-        /* UE IPsec offer (TS 33.203 §7.2.1); a refresh offers new
-         * parameters relative to it. */
+        /* UE IPsec offer (TS 33.203 §7.2.1); its SPIs are replaced by the
+         * reserved ones below. A refresh offers new parameters relative to it. */
         SecurityClientOffer ueSec = SecurityClientOffer.initial(new Random());
-        mSecurityOffer = ueSec;
 
         /* The source address the IMS PDN gives a socket to the P-CSCF. */
         String localIp;
@@ -1313,6 +1313,27 @@ public class ImsRegistrationController {
         mFallback.onPathProven();
         Log.i(TAG, "local IMS PDN address = " + localIp);
 
+        /* Inbound SPIs chosen by the kernel, so they cannot clash with another
+         * SA on this host; the provider owns them from here, and every path
+         * that drops it (stopStackAndReleaseSa) releases them. */
+        IpsecHelper.IpsecResult reservation;
+        try {
+            reservation = IpsecHelper.reserveInbound(mContext, localAddr, mSecurityOffer);
+        } catch (Exception e) {
+            Log.e(TAG, "inbound SPI reservation failed", e);
+            return false;
+        }
+        try {
+            ueSec = ueSec.withReservedSpis(reservation.inSpi.getSpi(), reservation.inSpiS.getSpi());
+        } catch (RuntimeException e) {
+            reservation.close();
+            Log.e(TAG, "reserved SPIs rejected", e);
+            return false;
+        }
+        mSecurityOffer = ueSec;
+        mAkaProvider = new HamelinPortsAkaProviderImpl(
+                mContext, mSlotId, ueSec, pcscf, localAddr, localIp, reservation);
+
         String securityClient = ueSec.headerValue();
 
         String impi = creds.imsi + "@" + creds.domain;
@@ -1329,8 +1350,6 @@ public class ImsRegistrationController {
             Log.e(TAG, "addSipTransports failed");
             return false;
         }
-        mAkaProvider = new HamelinPortsAkaProviderImpl(
-                mContext, mSlotId, ueSec, pcscf, localAddr, localIp);
         mStack.setAkaProvider(mAkaProvider);
         mReportedExpiresSec = 0;
         mStack.setRegistrationListener(newRegistrationListener(gen));

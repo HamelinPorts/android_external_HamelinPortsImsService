@@ -1,12 +1,14 @@
 package org.hamelinports.ims.sip;
 
 import org.hamelinports.ims.net.IntegrityAlgorithm;
+import org.hamelinports.ims.net.SaParameters;
 
 import java.util.Random;
 
 /**
  * The UE's IPsec offer in Security-Client (TS 33.203 §7.2, RFC 3329): its
- * SPIs and ports for the two SA pairs. Immutable.
+ * SPIs and ports for the two SA pairs. Immutable. SPIs are unsigned 32-bit
+ * values held in an int.
  *
  * <p>Pure Java, so the host tests drive it directly.
  */
@@ -36,6 +38,19 @@ public final class SecurityClientOffer {
     }
 
     /**
+     * This offer with the inbound SPIs reserved in the kernel. Throws
+     * IllegalArgumentException unless both are at least 256 (unsigned) and
+     * distinct.
+     */
+    public SecurityClientOffer withReservedSpis(int reservedSpiC, int reservedSpiS) {
+        if (!SaParameters.isValidSpi(reservedSpiC) || !SaParameters.isValidSpi(reservedSpiS)
+                || reservedSpiC == reservedSpiS) {
+            throw new IllegalArgumentException("invalid reserved SPIs");
+        }
+        return new SecurityClientOffer(reservedSpiC, reservedSpiS, portC, portS);
+    }
+
+    /**
      * The offer of a re-registration over this offer's SAs (TS 33.203 §7.4):
      * new SPIs that collide with neither of this offer's, a new port-c and the
      * same port-s.
@@ -52,7 +67,8 @@ public final class SecurityClientOffer {
         return new SecurityClientOffer(newSpiC, newSpiC + 1, newPortC, portS);
     }
 
-    private boolean usesSpi(int spi) {
+    /** Whether {@code spi} is this offer's spi-c or spi-s. */
+    public boolean usesSpi(int spi) {
         return spi == spiC || spi == spiS;
     }
 
@@ -63,8 +79,8 @@ public final class SecurityClientOffer {
      */
     public String headerValue() {
         String common = "ipsec-3gpp;prot=esp;mod=trans"
-                + ";spi-c=" + spiC
-                + ";spi-s=" + spiS
+                + ";spi-c=" + Integer.toUnsignedString(spiC)
+                + ";spi-s=" + Integer.toUnsignedString(spiS)
                 + ";port-c=" + portC
                 + ";port-s=" + portS;
         StringBuilder value = new StringBuilder();
