@@ -14,6 +14,7 @@
 #include "resip/stack/BranchParameter.hxx"
 #include "resip/stack/SdpContents.hxx"
 #include "rutil/Log.hxx"
+#include "reginfo_summary.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -98,7 +100,7 @@ struct Bridge {
     std::shared_ptr<int> mImsDecorator,mRegisterSecurityClient;
     AkaCache mAkaCache;
     unsigned mPortCTransportKey=0;
-    int mUePortS=0,mSlotId=0;
+    int mUePortC=0,mUePortS=0,mSlotId=0;
     std::string mPublicIdentity,mPcscfHostForSends,mLocalIpForCallId;
 
     void init() {

@@ -55,6 +55,8 @@
 #include "call_listener_slot.h"
 #include "sec_agree.h"
 #include "sip_log_redact.h"
+#include "sip_failure_diag.h"
+#include "reginfo_summary.h"
 #include "sip_private_logger.h"
 #include "subscription_diagnostics.h"
 #include "reg_subscription_retry.h"
@@ -241,6 +243,7 @@ struct AkaCache {
     /* The 401's Security-Server mechanisms as received; Security-Verify
      * mirrors them (TS 24.229 §5.1.1.5.1, RFC 3329 §2.3.1). */
     std::vector<resip::Token> securityVerify;
+    int         pcscfPortC = 0;
     int         pcscfPortS = 0;       /* P-CSCF's port-s, for Route on REGISTER 2 */
 };
 
@@ -621,15 +624,18 @@ static bool inspectSecurityServer(const resip::SipMessage& response,
     }
 }
 
+std::string diagHeaders(const resip::SipMessage& message);
+
 class HamelinPortsImsAuthManager : public resip::ClientAuthManager {
 public:
     HamelinPortsImsAuthManager(Bridge* bridge,
                           AkaCache& cache,
                           std::shared_ptr<RegisterSecurityClient> securityClient,
                           const std::string& pcscfHost,
-                          unsigned int portCTransportKey)
+                          unsigned int portCTransportKey, int uePortC, int uePortS)
         : mBridge(bridge), mCache(cache), mSecurityClient(std::move(securityClient)),
-          mPcscfHost(pcscfHost), mPortCTransportKey(portCTransportKey) {}
+          mPcscfHost(pcscfHost), mPortCTransportKey(portCTransportKey),
+          mUePortC(uePortC), mUePortS(uePortS) {}
 
     bool handle(resip::UserProfile& userProfile,
                 resip::SipMessage&  origRequest,
@@ -637,6 +643,7 @@ public:
         const int code = response.header(resip::h_StatusLine).statusCode();
         LOGI("AKA handle: entry code=%d hasWWW=%d", code,
              response.exists(resip::h_WWWAuthenticates) ? 1 : 0);
+        if (code >= 300) logFinalFailure(response, code);
         if (code != 401 && code != 407) {
             LOGI("AKA handle: not 401/407, deferring to base");
             return resip::ClientAuthManager::handle(userProfile, origRequest, response);
@@ -676,6 +683,69 @@ public:
     }
 
 private:
+    int refreshPortC() const {
+        if (!mSecurityClient) return 0;
+        const auto offer = mSecurityClient->current();
+        for (const auto& text : hamelinports::splitMechanismList(
+                std::string(offer.data(), offer.size()))) {
+            hamelinports::SecMechanism mechanism;
+            if (!hamelinports::parseMechanism(text, &mechanism) || mechanism.name != "ipsec-3gpp")
+                continue;
+            const auto* port = mechanism.param("port-c");
+            uint64_t value;
+            if (port && hamelinports::sec_agree_detail::parseDecimal(*port, 1, UINT16_MAX, &value))
+                return static_cast<int>(value);
+        }
+        return 0;
+    }
+
+    void logFinalFailure(const resip::SipMessage& response, int code) const noexcept {
+        try {
+            const auto method = response.header(resip::h_CSeq).method();
+            if (method == resip::REGISTER) return;
+
+            hamelinports::SipFailureFacts facts;
+            facts.method = resip::getMethodName(method).c_str();
+            facts.code = code;
+            facts.reason = response.header(resip::h_StatusLine).reason().c_str();
+            facts.fromWire = response.isFromWire();
+            if (facts.fromWire) {
+                facts.localPort = response.getReceivedTransportTuple().getPort();
+                facts.remotePort = response.getSource().getPort();
+                if (mCache.pcscfPortS != 0) {
+                    facts.akaPortC = mUePortC;
+                    facts.akaPortS = mUePortS;
+                    facts.refreshPortC = refreshPortC();
+                    facts.pcscfPortC = mCache.pcscfPortC;
+                    facts.pcscfPortS = mCache.pcscfPortS;
+                }
+            }
+
+            if (response.exists(resip::h_Vias)) {
+                const auto& vias = response.header(resip::h_Vias);
+                facts.vias = vias.size();
+                if (!vias.empty()) {
+                    const auto& top = vias.front();
+                    facts.transport = resip::toData(resip::toTransportType(top.transport())).c_str();
+                    facts.received = top.exists(resip::p_received);
+                    facts.rport = top.exists(resip::p_rport);
+                }
+            }
+            facts.recordRoute = response.exists(resip::h_RecordRoutes);
+            facts.secServer = response.exists(resip::h_SecurityServers);
+            facts.secVerify = response.exists(resip::h_SecurityVerifies);
+            facts.pai = response.exists(resip::h_PAssertedIdentities);
+            facts.path = response.exists(resip::h_Paths);
+            if (response.exists(resip::h_RetryAfter))
+                facts.retryAfter = response.header(resip::h_RetryAfter).value();
+            if (response.exists(resip::h_Server))
+                facts.server = response.header(resip::h_Server).value().c_str();
+            LOGW("%s%s", hamelinports::formatSipFailure(facts).c_str(), diagHeaders(response).c_str());
+        } catch (...) {
+            LOGW("SIP_FINAL code=%d diagnostics=unreadable", code);
+        }
+    }
+
     bool doAkaAuth(resip::UserProfile& userProfile,
                    resip::SipMessage&  origRequest,
                    const resip::SipMessage& response,
@@ -800,6 +870,7 @@ private:
         }
         mCache.res = res;
         mCache.securityVerify = std::move(securityVerify);
+        mCache.pcscfPortC = serverPortC;
         mCache.pcscfPortS = serverPortS;
 
         /* Bump CSeq for REGISTER 2. reSIProcate's base
@@ -857,6 +928,8 @@ private:
     std::shared_ptr<RegisterSecurityClient> mSecurityClient;
     std::string      mPcscfHost;
     unsigned int     mPortCTransportKey = 0;
+    int              mUePortC = 0;
+    int              mUePortS = 0;
     std::atomic<int> mAkaRounds{0};
 };
 
@@ -871,14 +944,12 @@ std::string diagHeaders(const resip::SipMessage& m) {
     static const resip::ExtensionHeader kPDebugInfo("P-Debug-Info");
     std::string out;
     auto add = [&out](const char* name, const std::string& value) {
-        out += std::string(" ") + name + "=\"" + hamelinports::scrubIdentities(value) + "\"";
+        out += hamelinports::diagnosticHeader(name, value);
     };
     try {
         if (m.exists(resip::h_Warnings)) {
             for (const auto& w : m.header(resip::h_Warnings)) {
-                std::stringstream s;
-                w.encode(s);
-                add("Warning", s.str());
+                add("Warning", std::to_string(w.code()) + " " + w.text().c_str());
             }
         }
         if (m.exists(resip::h_Reasons)) {
@@ -2912,9 +2983,10 @@ public:
     bool handlesSubscriptionRecovery() const override { return true; }
     std::function<void(resip::ClientSubscriptionHandle)> onAccepted;
     std::function<void(resip::ClientSubscriptionHandle, unsigned)> onLost;
-    void onNewSubscription(resip::ClientSubscriptionHandle,
+    void onNewSubscription(resip::ClientSubscriptionHandle h,
                            const resip::SipMessage& notify) override {
         LOGI("SUBSCRIBE reg: first NOTIFY received");
+        if (notify.isRequest() && logReginfo(notify)) mFirstReginfo = h.getId();
     }
     /* reSIProcate contract (SubscriptionHandler.hxx:18): every
      * onUpdateFoo MUST be followed by acceptUpdate() or rejectUpdate()
@@ -2924,18 +2996,21 @@ public:
      * requests (suspected cause of MO MESSAGE 404 on this network). */
     void onUpdatePending(resip::ClientSubscriptionHandle h,
                         const resip::SipMessage& notify, bool /*outOfOrder*/) override {
+        logReginfoUpdate(h, notify);
         LOGI("SUBSCRIBE reg: update pending -> acceptUpdate");
         h->acceptUpdate();
         if (onAccepted) onAccepted(h);
     }
     void onUpdateActive(resip::ClientSubscriptionHandle h,
                        const resip::SipMessage& notify, bool /*outOfOrder*/) override {
+        logReginfoUpdate(h, notify);
         LOGI("SUBSCRIBE reg: update active -> acceptUpdate");
         h->acceptUpdate();
         if (onAccepted) onAccepted(h);
     }
     void onUpdateExtension(resip::ClientSubscriptionHandle h,
                           const resip::SipMessage& notify, bool /*outOfOrder*/) override {
+        logReginfoUpdate(h, notify);
         LOGI("SUBSCRIBE reg: update extension -> acceptUpdate");
         h->acceptUpdate();
         if (onAccepted) onAccepted(h);
@@ -2947,6 +3022,7 @@ public:
     }
     void onTerminated(resip::ClientSubscriptionHandle h,
                      const resip::SipMessage* msg) override {
+        if (mFirstReginfo == h.getId()) mFirstReginfo.reset();
         int code = 0;
         if (msg && msg->isResponse()) {
             code = msg->header(resip::h_StatusLine).statusCode();
@@ -2962,6 +3038,33 @@ public:
         } catch (...) {}
         if (onLost) onLost(h, retryAfter);
     }
+private:
+    static bool logReginfo(const resip::SipMessage& notify) noexcept {
+        try {
+            if (!notify.exists(resip::h_ContentType)) return false;
+            const auto& type = notify.header(resip::h_ContentType);
+            if (!resip::isEqualNoCase(type.type(), "application")
+                    || !resip::isEqualNoCase(type.subType(), "reginfo+xml")) return false;
+            const auto& body = notify.getRawBody();
+            const auto xml = body.getLength()
+                    ? std::string_view(body.getBuffer(), body.getLength()) : std::string_view();
+            LOGI("%s", hamelinports::summarizeReginfo(xml).c_str());
+        } catch (...) {
+            LOGI("REGINFO unparsable");
+        }
+        return true;
+    }
+
+    void logReginfoUpdate(resip::ClientSubscriptionHandle h, const resip::SipMessage& notify) {
+        // The first NOTIFY can reach both onNewSubscription and an update callback.
+        if (mFirstReginfo == h.getId()) {
+            mFirstReginfo.reset();
+            return;
+        }
+        logReginfo(notify);
+    }
+
+    std::optional<resip::Handled::Id> mFirstReginfo;
 };
 
 class HamelinPortsSmsHandler : public resip::ClientPagerMessageHandler,
@@ -2974,15 +3077,17 @@ public:
 
     void onSuccess(resip::ClientPagerMessageHandle, const resip::SipMessage& msg) override {
         const int code = msg.header(resip::h_StatusLine).statusCode();
-        LOGI("SMS onSuccess: %d PAI=%s%s", code, hamelinports::maskedLogValue(paiHost(msg)).c_str(), hamelinports::maskedLogValue(diagHeaders(msg)).c_str());
+        LOGI("SMS onSuccess: %d PAI=%s%s", code,
+             hamelinports::maskedLogValue(paiHost(msg)).c_str(), diagHeaders(msg).c_str());
         upcall(gIds.smsSendSuccess, code, "");
     }
     void onFailure(resip::ClientPagerMessageHandle, const resip::SipMessage& msg,
                    std::unique_ptr<resip::Contents> contents) override {
         const int code = msg.header(resip::h_StatusLine).statusCode();
         const std::string r = msg.header(resip::h_StatusLine).reason().c_str();
-        LOGE("SMS onFailure: %d %s PAI=%s%s", code, hamelinports::maskedLogValue(r).c_str(), hamelinports::maskedLogValue(paiHost(msg)).c_str(),
-             hamelinports::maskedLogValue(diagHeaders(msg)).c_str());
+        LOGE("SMS onFailure: %d %s origin=%s PAI=%s%s", code,
+             hamelinports::maskedLogValue(r).c_str(), hamelinports::sipOrigin(msg.isFromWire()),
+             hamelinports::maskedLogValue(paiHost(msg)).c_str(), diagHeaders(msg).c_str());
         int rpMr = -1;
         if (contents) {
             const auto* octets = dynamic_cast<const resip::OctetContents*>(contents.get());
@@ -3322,6 +3427,7 @@ public:
             }
             mTransports.push_back(tC->getKey());
             mPortCTransportKey = tC->getKey();
+            mUePortC = portC;
             LOGI("SIP_TRANSPORT role=CLIENT state=BOUND");
 
             resip::Transport* tS = mStack->addTransport(
@@ -3481,7 +3587,7 @@ public:
             mDum->setClientAuthManager(
                     std::make_unique<HamelinPortsImsAuthManager>(
                             this, mAkaCache, mRegisterSecurityClient, pcscfHost,
-                            mPortCTransportKey));
+                            mPortCTransportKey, mUePortC, mUePortS));
             mDum->setClientRegistrationHandler(&mRegHandler);
 
             /* The AOR drives From and To in the REGISTER. Per 3GPP
@@ -3642,6 +3748,8 @@ public:
         }
         try {
             resip::NameAddr target{resip::Data(targetUri)};
+            /* A retry must use makePagerMessage to build a fresh request.
+             * Resending a decorated or received message duplicates Security-Verify. */
             auto msg = mDum->makePagerMessage(target, mProf);
 
             /* Pin the outbound SipMessage to the portC transport so the
@@ -4143,6 +4251,7 @@ private:
     std::shared_ptr<resip::MasterProfile>      mProf;
     std::vector<unsigned int>                  mTransports;
     unsigned int                               mPortCTransportKey = 0;
+    int                                        mUePortC = 0;
     int                                        mUePortS = 0;
     std::string                                mPcscfHostForSends;
     std::string                                mLocalIpForCallId;
