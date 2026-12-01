@@ -19,6 +19,8 @@ NATIVE = ['AKA: REGISTER 2 destination pinned', 'retargeted to %s (outbound-prox
           'public identity set', 'SUBSCRIBE reg fired', 'SIP_TRANSPORT role=CLIENT', 'SIP_TRANSPORT role=SERVER',
           'Via/Contact host:port', 'startRegister submitted:', 'MESSAGE submitted:']
 
+NATIVE += ['SMS onSuccess:', 'SMS onFailure:', 'formatSipFailure(facts)', 'summarizeReginfo(xml)']
+
 def expressions(text, prefix, markers):
     calls = re.findall(prefix + r'\([\s\S]*?\);', text)
     out = []
@@ -62,6 +64,8 @@ def native_run(calls, diagnostics, helper=None):
     with tempfile.TemporaryDirectory(prefix='ims-log-native-') as tmp:
         path = Path(tmp)
         text = '''#include "sip_log_redact.h"
+#include "sip_failure_diag.h"
+#include "reginfo_summary.h"
 #include <cassert>
 #include <cstdio>
 #include <sstream>
@@ -74,8 +78,10 @@ template<typename... T> void emit(const char* f,T...args){
  std::string logged(out);
  for (const auto& value : {secret, std::string("001010123456789"), std::string("2001:db8::1")})
   assert(logged.find(value)==std::string::npos);
- if (logged.find("REGISTER failure diagnostics:")==0)
+ if (logged.find("REGISTER failure diagnostics:")==0 || logged.find("SMS on")==0)
   assert(logged.find("P-Debug-Info=")!=std::string::npos);
+ if (logged.find("SMS onFailure:")==0)
+  assert(logged.find("origin=local")!=std::string::npos);
 }
 #define LOGI(...) emit(__VA_ARGS__)
 #define LOGW(...) emit(__VA_ARGS__)
@@ -86,9 +92,11 @@ namespace resip {
 const int h_StatusLine=1,h_Warnings=2,h_Reasons=3;
 struct ExtensionHeader {explicit ExtensionHeader(const char*) {}};
 struct HeaderValue {
- std::string text;
- void encode(std::ostream& out) const {out << text;}
- const std::string& value() const {return text;}
+ std::string raw;
+ int code() const {return 399;}
+ const std::string& text() const {return raw;}
+ void encode(std::ostream& out) const {out << raw;}
+ const std::string& value() const {return raw;}
 };
 struct SipMessage {
  bool exists(int) const {return false;}
@@ -99,13 +107,13 @@ struct SipMessage {
  }
 };
 }
-struct Message {Message& header(int){return *this;}std::string reason(){return secret;}};
+struct Message : resip::SipMessage {
+ Message& header(int){return *this;}
+ std::string reason(){return secret;}
+ bool isFromWire() const {return false;}
+};
 struct Bridge {};
 std::string paiHost(Message&){return secret;}
-std::string diagHeaders(Message&){
- return " P-Debug-Info=impu=sip:" + secret
-        + "@ims.example;imsi=001010123456789;ue=[2001:db8::1]";
-}
 std::string maskedContacts(Message&){return secret;}
 std::string bridgeLastMtPai(Bridge*){return secret;}
 std::string bridgeLastMtCallId(Bridge*){return secret;}
@@ -120,6 +128,10 @@ bool hasAlg=true,fromWire=true,submitReport=false;long serverSpiC=1,serverSpiS=2
 int code=500,retryAfterSec=1,serverPortC=1;
 unsigned mPortCTransportKey=1;int serverPortS=2,portC=3,portS=4,pcscfCleartextPort=5;
 Transport transport;auto tC=&transport;auto tS=&transport;std::vector<char> body(3);
+hamelinports::SipFailureFacts facts;
+facts.reason="sip:" + secret + "@example.net";
+facts.server=secret + "@example.net";
+const std::string xml="<reginfo><registration aor='" + secret + "'/></reginfo>";
 ''' + '\n'.join(
     '{ const resip::SipMessage response; ' + call + ' }'
     if 'REGISTER failure diagnostics:' in call else call for call in calls
@@ -129,6 +141,7 @@ assert(hamelinports::maskedLogValue("7")=="<redacted>");
 assert(hamelinports::maskedLogValue("")=="<empty>");
 }'''
         (path / 'probe.cpp').write_text(text)
+        (path / 'sip_failure_diag.h').write_text((APP / 'jni/sip_failure_diag.h').read_text())
         (path / 'sip_log_redact.h').write_text(helper or (APP / 'jni/sip_log_redact.h').read_text())
         result = subprocess.run(['g++', '-std=c++17', '-I' + str(APP / 'jni'), str(path / 'probe.cpp'), '-o', str(path / 'probe')], capture_output=True)
         assert result.returncode == 0, 'native log probe must compile\n' + result.stderr.decode()
@@ -141,10 +154,12 @@ def main():
     native_source=(APP / 'jni/hamelinports_ims_jni.cpp').read_text()
     reg_handler = native_source[native_source.index('class HamelinPortsRegHandler'):]
     failure = reg_handler[reg_handler.index('void onFailure('):reg_handler.index('void onRemoved(')]
-    register_line, = expressions(failure, r'LOGW', ['REGISTER failure diagnostics:'])
-    start = native_source.index('std::string diagHeaders(')
+    register_lines = (expressions(failure, r'LOGW', ['REGISTER failure diagnostics:'])
+                      if 'REGISTER failure diagnostics:' in failure else [])
+    sms_failure, = expressions(native_source, r'LOGE', ['SMS onFailure:'])
+    start = native_source.index('std::string diagHeaders(const resip::SipMessage& m) {')
     diagnostics = native_source[start:native_source.index('\n}\n', start) + 2]
-    native = expressions(native_source, r'LOG[IEW]', NATIVE) + [register_line]
+    native = expressions(native_source, r'LOG[IEW]', NATIVE) + register_lines
     native += [call for call in re.findall(r'LOG[IEW]\([\s\S]*?\);',native_source)
                if 'hamelinports::maskedLogValue' in call and call not in native]
     assert 'ExceptionDescribe' not in native_source, 'raw JNI exception diagnostics remain'
@@ -154,14 +169,17 @@ def main():
     helper = (SRC / 'LogPrivacy.java').read_text()
     assert java_run(java, helper) == native_run(native, diagnostics) == 0
     controls = 0
-    unchecked = diagnostics.replace('hamelinports::scrubIdentities(value)', 'value')
-    assert unchecked != diagnostics and native_run(native, unchecked) != 0, 'REGISTER scrub bypass survived'
-    print('CAUGHT REGISTER diagnostic scrub bypass')
-    masked = register_line.replace('diagHeaders(response)', 'hamelinports::maskedLogValue(diagHeaders(response))')
-    assert masked != register_line
-    assert native_run([masked], diagnostics) != 0, 'fully masked REGISTER diagnostic survived'
-    print('CAUGHT fully masked REGISTER diagnostic')
-    controls += 2
+    unchecked = diagnostics.replace('hamelinports::diagnosticHeader(name, value)', 'value')
+    assert unchecked != diagnostics and native_run(native, unchecked) != 0, 'diagnostic scrub bypass survived'
+    print('CAUGHT diagnostic header scrub bypass')
+    controls += 1
+    for line in register_lines + [sms_failure]:
+        masked = re.sub(r'diagHeaders\((response|msg)\)',
+                        lambda match: f'hamelinports::maskedLogValue({match[0]})', line)
+        assert masked != line
+        assert native_run([masked], diagnostics) != 0, 'fully masked diagnostic survived'
+        print('CAUGHT fully masked diagnostic')
+        controls += 1
     for lang, calls, marker in [('Java', java, 'LogPrivacy.mask('),
                                  ('native', native, 'hamelinports::maskedLogValue(')]:
         for index, call in enumerate(calls):
@@ -171,6 +189,9 @@ def main():
                 while depth:
                     depth+=(call[end]=='(')-(call[end]==')');end+=1
                 value=call[opening:end-1]
+                if value.startswith('diagHeaders('):
+                    cursor=end
+                    continue
                 if lang=='native' and call[end:end+8]=='.c_str()':
                     end+=8
                     if not value.endswith(('.c_str()','.what()')):value+=' .c_str()'
