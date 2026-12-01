@@ -1085,12 +1085,15 @@ public class ImsRegistrationController {
         if (mAkaProvider == null) return;
         boolean callActive = isCallActive();
         int count = mAkaProvider.retireRefreshSas(SystemClock.elapsedRealtime(), callActive);
-        if (count > 0) {
-            mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.RETIRED;
-            mDiag.mRefreshSaRetired += count;
-            Log.i(TAG, "SECURITY_SWITCH outcome=RETIRED count=" + count);
-        }
+        recordRefreshSaRetired(count);
         if (!callActive) scheduleRefreshSaRetire();
+    }
+
+    private void recordRefreshSaRetired(int count) {
+        if (count <= 0) return;
+        mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.RETIRED;
+        mDiag.mRefreshSaRetired += count;
+        Log.i(TAG, "SECURITY_SWITCH outcome=RETIRED count=" + count);
     }
 
     /**
@@ -1257,10 +1260,12 @@ public class ImsRegistrationController {
         }
         boolean switchFailed = false;
         if (wasRefresh) {
-            if (mAkaProvider != null && mAkaProvider.switchToRefresh(now)) {
+            int retired = mAkaProvider != null ? mAkaProvider.switchToRefresh(now) : -1;
+            if (retired >= 0) {
                 mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.SWITCHED;
                 mDiag.mRefreshSaSwitched++;
                 Log.i(TAG, "SECURITY_SWITCH outcome=SWITCHED");
+                recordRefreshSaRetired(retired);
                 scheduleRefreshSaRetire();
             } else {
                 switchFailed = true;

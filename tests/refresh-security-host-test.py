@@ -2,12 +2,16 @@
 """Exercise the production refresh callbacks with real registration policy and SA spies."""
 import argparse
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 
 APP = Path(__file__).resolve().parents[1]
 SRC = APP / 'src/org/hamelinports/ims'
 SOURCE = (SRC / 'ImsRegistrationController.java').read_text()
+PROVIDER = 'sip/HamelinPortsAkaProviderImpl.java'
+PROVIDER_SOURCE = (SRC / PROVIDER).read_text()
+IPSEC_SPIES = runpy.run_path(str(APP / 'tests/security-registration-host-test.py'))['stubs']
 
 
 def fragment(marker):
@@ -26,22 +30,27 @@ MARKERS = (
     'private void handleDeregistered(', 'private void handleOutcomeOverdue(',
     'private void abandonRefresh(', 'private void recordRefreshAbandoned(',
     'private void scheduleRefreshSaRetire(', 'private void retireRefreshSas(',
+    'private void recordRefreshSaRetired(',
     'private void handleCallEnded(', 'private void stopStackAndReleaseSa(',
     'private void releaseDrainingSa(',
 )
 
 PROGRAM = '''package org.hamelinports.ims;
+import android.content.Context;
+import android.net.IpSecManager;
 import android.os.SystemClock;
 import android.os.RemoteException;
 import java.net.InetAddress;
 import java.util.*;
+import org.hamelinports.ims.net.IpsecHelper;
 import org.hamelinports.ims.reg.*;
 import org.hamelinports.ims.sip.SecurityClientOffer;
 
 public class RefreshSecurityTest {
     static final String TAG = "fixture";
     static final long STACK_DRAIN_MS = 2000, SA_RELEASE_DRAIN_MS = 3000, T0 = 5_000_000;
-    static final long SA_RETIRE_MS = 32_000;
+    static final long SA_RETIRE_MS =
+            org.hamelinports.ims.sip.HamelinPortsAkaProviderImpl.REFRESH_SA_DRAIN_MS;
     static int scenarios;
 
     static class Log {
@@ -91,55 +100,73 @@ public class RefreshSecurityTest {
     }
 
     static class HamelinPortsAkaProviderImpl {
-        final String ip;
-        boolean pending, active, installFails, reservationFails;
+        final Context context = new Context();
+        final org.hamelinports.ims.sip.HamelinPortsAkaProviderImpl provider;
+        boolean pending, installFails, reservationFails;
         int switched, abandoned, closed, retired;
         boolean removedRule;
-        long retireAt = -1;
-        HamelinPortsAkaProviderImpl(String ip) { this.ip = ip; }
-        String localIp() { return ip; }
-        SecurityClientOffer beginRefresh(Random random) {
+        HamelinPortsAkaProviderImpl(String ip) {
+            try {
+                InetAddress local = InetAddress.getLoopbackAddress();
+                var reserved = IpsecHelper.reserveInbound(context, local, null);
+                var offer = SecurityClientOffer.initial(new Random(5))
+                        .withReservedSpis(reserved.inSpi.getSpi(), reserved.inSpiS.getSpi());
+                provider = new org.hamelinports.ims.sip.HamelinPortsAkaProviderImpl(
+                        context, 0, offer, local, local, ip, reserved);
+                check(provider.onAuthChallenge(new byte[16], new byte[16],
+                        60000, 60001, 6200, 6201, "hmac-md5-96") != null, "install AKA set");
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        }
+        String localIp() { return provider.localIp(); }
+        SecurityClientOffer beginRefresh(Random random) throws Exception {
             if (reservationFails) throw new IllegalStateException("fixture");
             check(!pending && closed == 0, "provider available");
+            SecurityClientOffer offer = provider.beginRefresh(random);
             pending = true;
-            return SecurityClientOffer.initial(random);
+            return offer;
         }
         boolean abandonRefresh() {
-            if (!pending) return false;
+            if (!provider.abandonRefresh()) return false;
             pending = false;
             abandoned++;
             return true;
         }
-        boolean switchToRefresh(long now) {
+        int switchToRefresh(long now) {
             check(pending, "switch with pending reservation");
             pending = false;
-            if (installFails) return false;
-            switched++;
-            if (active) retireAt = now + SA_RETIRE_MS;
-            active = true;
-            return true;
+            if (installFails) IpSecManager.failAt = IpSecManager.actions + 1;
+            try {
+                int count = provider.switchToRefresh(now);
+                if (count >= 0) switched++;
+                return count;
+            } finally {
+                IpSecManager.failAt = -1;
+            }
         }
-        long nextRefreshRetireAtMs() { return retireAt; }
+        long nextRefreshRetireAtMs() { return provider.nextRefreshRetireAtMs(); }
         int retireRefreshSas(long now, boolean callActive) {
-            if (callActive || retireAt < 0 || now < retireAt) return 0;
-            retireAt = -1;
-            retired++;
-            return 1;
+            int count = provider.retireRefreshSas(now, callActive);
+            retired += count;
+            return count;
         }
         void close(boolean removeRule) {
             closed++;
             removedRule = removeRule;
-            pending = active = false;
-            retireAt = -1;
+            provider.close(removeRule);
         }
-        int open() { return (pending ? 1 : 0) + (active ? 1 : 0) + (retireAt >= 0 ? 1 : 0); }
+        long open() {
+            long pairs = context.manager.ownedSpis.stream().filter(s -> s.inbound && !s.closed).count() / 2;
+            return pairs - (closed == 0 ? 1 : 0); // Exclude the AKA pair.
+        }
     }
 
     final Object mDelayedRegWork = new Object(), mRefreshSaRetireWork = new Object();
     final Object mSaReleaseWork = new Object();
     final List<HamelinPortsAkaProviderImpl> mDrainingSaProviders = new ArrayList<>();
-    final HamelinPortsAkaProviderImpl original = new HamelinPortsAkaProviderImpl("local-a");
-    HamelinPortsAkaProviderImpl mAkaProvider = original;
+    final HamelinPortsAkaProviderImpl original;
+    HamelinPortsAkaProviderImpl mAkaProvider;
     final RegistrationState mState = new RegistrationState();
     final IwlanKeepaliveState mKeepalive = new IwlanKeepaliveState();
     final RefreshPolicy.SecurityRetryBudget mSecurityRetries = new RefreshPolicy.SecurityRetryBudget();
@@ -186,6 +213,9 @@ public class RefreshSecurityTest {
 
     RefreshSecurityTest(boolean liveness) {
         Log.lines.clear();
+        IpSecManager.reset();
+        original = new HamelinPortsAkaProviderImpl("local-a");
+        mAkaProvider = original;
         mLastBoundIface = liveness ? "ipsec" : "rmnet";
         mState.setRunning(true);
         mState.beginFresh(T0 - 2000);
@@ -351,6 +381,41 @@ public class RefreshSecurityTest {
         test.finish();
     }
 
+    static void checkInboundPairs(int pairs) {
+        check(IpSecManager.spis.stream().filter(s -> s.inbound && !s.closed).count() == 2 * pairs,
+                "open inbound SPI count");
+        check(IpSecManager.transforms.stream().filter(t -> t.inbound && !t.closed).count() == 2 * pairs,
+                "open inbound transform count");
+    }
+
+    static void refreshDuringCall() {
+        var test = new RefreshSecurityTest(false);
+        test.call = true;
+        for (int i = 0; i < 5; i++) {
+            SystemClock.now = test.mState.nextRefreshWindow().startMs;
+            test.mHandler.runDue();
+            test.send(false);
+            test.ok();
+            checkInboundPairs(i == 0 ? 2 : 3);
+            int early = Math.max(0, i - 1);
+            check(test.original.retired == 0 && test.mDiag.mRefreshSaRetired == early,
+                    "count early retirements during call");
+            check(Log.lines.stream().filter(s -> s.equals("SECURITY_SWITCH outcome=RETIRED count=1"))
+                    .count() == early, "log early retirements during call");
+        }
+        check(test.mDiag.mRefreshSaSwitched == 5, "five accepted refreshes");
+        long due = SystemClock.now + SA_RETIRE_MS;
+        test.call = false;
+        test.handleCallEnded();
+        checkInboundPairs(3);
+        SystemClock.now = due;
+        test.mHandler.runDue();
+        checkInboundPairs(2);
+        check(test.original.retired == 1 && test.mDiag.mRefreshSaRetired == 4,
+                "drain the remaining previous pair");
+        test.finish();
+    }
+
     static void releaseAfterStackStop(String replacementIp) {
         var test = new RefreshSecurityTest(false);
         test.send(false);
@@ -390,6 +455,7 @@ public class RefreshSecurityTest {
         localFailures();
         failedSwitchAndShortLease();
         retirement();
+        refreshDuringCall();
         releaseAfterStackStop("local-a");
         releaseAfterStackStop("local-b");
         System.out.println("PASS refresh_security scenarios=" + scenarios);
@@ -398,7 +464,7 @@ public class RefreshSecurityTest {
 '''
 
 
-def run(methods):
+def run(methods, provider=PROVIDER_SOURCE):
     with tempfile.TemporaryDirectory(prefix='refresh-security-') as td:
         tmp = Path(td)
         files = {
@@ -406,15 +472,20 @@ def run(methods):
             'SystemClock.java': ('package android.os; public class SystemClock {'
                                  'public static long now; public static long elapsedRealtime(){return now;}}'),
             'RemoteException.java': 'package android.os; public class RemoteException extends Exception {}',
+            'org/hamelinports/ims/' + PROVIDER: provider,
+            **IPSEC_SPIES,
         }
         for name, value in files.items():
-            (tmp / name).write_text(value)
+            path = tmp / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
         production = [SRC / 'reg' / (name + '.java') for name in (
             'RegistrationState', 'RegistrationSnapshot', 'RefreshPolicy', 'OutgoingGate',
             'IwlanFallbackTracker', 'IwlanKeepaliveState')]
-        production.append(SRC / 'sip/SecurityClientOffer.java')
-        production.append(SRC / 'net/IntegrityAlgorithm.java')
-        built = subprocess.run(['javac', '-d', td, *tmp.glob('*.java'), *production],
+        production += [SRC / name for name in ('sip/SecurityClientOffer.java', 'sip/AkaProvider.java',
+                                               'sip/AkaResult.java', 'net/IpsecHelper.java',
+                                               'net/IntegrityAlgorithm.java')]
+        built = subprocess.run(['javac', '-d', td, *tmp.rglob('*.java'), *production],
                                capture_output=True, text=True)
         assert built.returncode == 0, built.stderr
         return subprocess.run(['java', '-cp', td, 'org.hamelinports.ims.RefreshSecurityTest'],
@@ -431,6 +502,8 @@ def main():
     print(result.stdout, end='')
     if args.mutants:
         cases = [
+            ('early-retirement-not-reported', '                recordRefreshSaRetired(retired);', '',
+             'count early retirements during call'),
             ('failure-leaks', 'abandonRefresh(statusCode);', '', 'pending pair released'),
             ('liveness-401-short-circuited', ' && statusCode != 401', '', 'retry reason and delay'),
             ('overdue-leaks', 'abandonRefresh(-1);\n        releaseWakeLock("outcome overdue");',
@@ -450,7 +523,14 @@ def main():
             assert methods.count(before) == 1, label
             result = run(methods.replace(before, after))
             assert result.returncode != 0 and 'AssertionError: ' + assertion in result.stderr, (label, result.stderr)
-        print(f'PASS refresh_security mutants_killed={len(cases)}')
+        limits = [('no-early-close', 'false && mRetiringRefreshes.size() > 1'),
+                  ('keeps-two-previous-pairs', 'mRetiringRefreshes.size() > 2')]
+        before = 'mRetiringRefreshes.size() > 1'
+        assert PROVIDER_SOURCE.count(before) == 1
+        for label, after in limits:
+            result = run(methods, PROVIDER_SOURCE.replace(before, after))
+            assert result.returncode != 0 and 'AssertionError: open inbound SPI count' in result.stderr, (label, result.stderr)
+        print(f'PASS refresh_security mutants_killed={len(cases) + len(limits)}')
 
 
 if __name__ == '__main__':

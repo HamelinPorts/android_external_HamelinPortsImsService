@@ -55,7 +55,7 @@ public class IwlanProbe {
  static class SecurityClientOffer {String headerValue(){return "synthetic";}}
  static class Provider {
   SecurityClientOffer beginRefresh(Random random){return new SecurityClientOffer();}
-  boolean switchToRefresh(long now){return true;}
+  int switchToRefresh(long now){return 0;}
  }
  Provider mAkaProvider=new Provider();
  static class Diag {RefreshSaOutcome mLastRefreshSaOutcome;int mRefreshSaSwitched;long mNextCheckElapsedMs;int regs,deregs;void onRegistered(int e){regs++;}void onDeregistered(int c,String r){deregs++;}void onRefresh(boolean s){}}
@@ -81,7 +81,7 @@ public class IwlanProbe {
  Handler mHandler=new Handler();AlarmManager mAlarmManager=new AlarmManager();Stack mStack=new Stack();Object mFallbackExpiry=new Object(),mDelayedRegWork=new Object(),mCheckAlarm=new Object();
  long wakeBound;int fresh,stops,watchdogCancels;
  boolean isCallActive(){return callActive;}void cancelImsPdnWatchdog(){watchdogCancels++;}
- void expireFallbackPending(long now){}void logFreshReason(String trigger,long now){}void abandonRefresh(int statusCode){}void scheduleRefreshSaRetire(){}void retireRefreshSas(){}
+ void expireFallbackPending(long now){}void logFreshReason(String trigger,long now){}void abandonRefresh(int statusCode){}void recordRefreshSaRetired(int count){}void scheduleRefreshSaRetire(){}void retireRefreshSas(){}
  void acquireWakeLock(long bound,String why){wakeBound=bound;}void releaseWakeLock(String why){}
  int refreshOverrideSec(){return 0;}int currentRegistrationTech(){return isIwlanIface(mLastBoundIface)?2:0;}int currentModemBridgeRat(){return currentRegistrationTech();}
  void publishState(){publishSnapshot(SystemClock.now);}

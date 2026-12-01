@@ -1036,7 +1036,7 @@ public:
         const bool fromWire = response.isFromWire();
         LOGE("REGISTER onFailure: %d %s retryAfter=%d fromWire=%d",
              code, hamelinports::maskedLogValue(reason).c_str(), retryAfterSec, fromWire ? 1 : 0);
-        LOGW("REGISTER failure diagnostics:%s", hamelinports::maskedLogValue(diagHeaders(response)).c_str());
+        LOGW("REGISTER failure diagnostics:%s", diagHeaders(response).c_str());
         upcallDeregistered(code, reason, retryAfterSec, fromWire);
     }
     void onRemoved(resip::ClientRegistrationHandle h,
