@@ -116,10 +116,12 @@ private:
         if (qualified.empty()) return false;
         if (close) {
             whitespace();
-            if (mStack.empty() || mStack.back() != qualified || !take(">")) return false;
+            if (mStack.empty() || mStack.back().qualified != qualified || !take(">")) return false;
             mStack.pop_back();
             return true;
         }
+
+        if (mStack.size() == 64) return false;
 
         std::string_view version, state, event, expires, duration;
         bool empty = false;
@@ -160,7 +162,7 @@ private:
         } else if (mStack.size() == 1 && element == "registration") {
             if (++mRegistrations <= kLimit)
                 mReported.push_back({enumValue(state, {"active", "terminated"}), {}, 0});
-        } else if (mStack.size() == 2 && localName(mStack.back()) == "registration"
+        } else if (mStack.size() == 2 && mStack.back().registration
                    && element == "contact") {
             ++mContacts;
             if (mRegistrations <= kLimit) {
@@ -179,16 +181,17 @@ private:
                 }
             }
         }
-        if (!empty) {
-            if (mStack.size() == 64) return false;
-            mStack.push_back(qualified);
-        }
+        if (!empty) mStack.push_back({qualified, element == "registration"});
         return true;
     }
 
     static constexpr size_t kLimit = 8;
     std::string_view mRest;
-    std::vector<std::string_view> mStack;
+    struct Element {
+        std::string_view qualified;
+        bool registration;
+    };
+    std::vector<Element> mStack;
     std::vector<Registration> mReported;
     std::string mVersion, mState;
     bool mRootSeen = false;

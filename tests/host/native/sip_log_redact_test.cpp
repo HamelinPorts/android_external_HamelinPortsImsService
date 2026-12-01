@@ -9,6 +9,8 @@
 
 #include <stdio.h>
 
+#include <chrono>
+#include <regex>
 #include <string>
 
 namespace {
@@ -47,12 +49,12 @@ const char* const kImsi = "001010123456789";
 bool hasNoIdentity(const std::string& s) {
     return s.find(kMsisdn) == std::string::npos && s.find(kImsi) == std::string::npos
             && s.find("5550123") == std::string::npos && s.find("alice") == std::string::npos
-            && s.find("2001:db8:1:2") == std::string::npos && s.find("198.51.100.") == std::string::npos;
+            && s.find("2001:db8:1:2") == std::string::npos && s.find("192.0.2.") == std::string::npos;
 }
 
 void userPartsAreMasked() {
-    CHECK_EQ(scrubIdentities("sip:+12025550123@ims.mnc001.mcc001.3gppnetwork.org"),
-             "sip:*@ims.mnc001.mcc001.3gppnetwork.org");
+    CHECK_EQ(scrubIdentities("sip:+12025550123@ims.mnc001.mcc001.3gppnetwork.example.net"),
+             "sip:*@ims.mnc001.mcc001.3gppnetwork.example.net");
     CHECK_EQ(scrubIdentities("<sips:alice@example.com>;tag=1"), "<sips:*@example.com>;tag=1");
     CHECK_EQ(scrubIdentities("tel:+12025550123;phone-context=x"), "tel:*;phone-context=x");
     CHECK_EQ(scrubIdentities("sip:192.0.2.10:5060"), "sip:[ip]:5060");
@@ -75,7 +77,7 @@ void warningReasonDebugInfoCarryNoIdentity() {
         "399 pcscf.example \"user sip:+12025550123@ims.example not allowed\"",
         "Q.850;cause=21;text=\"tel:+12025550123 barred\"",
         "SMS-over-IP barred; imsi=001010123456789; msisdn=12025550123",
-        "sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
+        "sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.example.net",
         "P-Debug-Info: impu=sip:alice@ims.example;imsi=001010123456789;ue=[2001:db8:1:2::1]",
     };
     for (const auto& h : headers) {
@@ -105,7 +107,7 @@ void freeTextDoesNotLeakSeparatedOrUppercaseIdentities() {
     CHECK_EQ(scrubIdentities("urn:gsma:imei:00000000-123456-0"), "urn:gsma:imei:*");
     CHECK_EQ(scrubIdentities("URN:GSMA:IMEI:00000000-123456-0"), "urn:gsma:imei:*");
     CHECK_EQ(scrubIdentities("UE 192.0.2.9 / 2001:db8::12 / ::1"), "UE [ip] / [ip] / [ip]");
-    CHECK_EQ(scrubIdentities("UE [fe80::1%wlan0]"), "UE [[ip]]");
+    CHECK_EQ(scrubIdentities("UE [2001:db8::1%wlan0]"), "UE [[ip]]");
     CHECK_EQ(scrubIdentities("SIP;cause=503;text=\"barred +1 (202) 555-0123\""),
              "SIP;cause=503;text=\"barred #\"");
 }
@@ -113,11 +115,11 @@ void freeTextDoesNotLeakSeparatedOrUppercaseIdentities() {
 void contactsShowFamilyPortAndFeatureTagOnly() {
     CHECK_EQ(maskedContact(1, "sip", "2001:db8:1:2::5", 5060, true, 3600),
              "#1 sip:*@v6:5060 smsip expires=3600");
-    CHECK_EQ(maskedContact(2, "sip", "198.51.100.2", 0, false, -1), "#2 sip:*@v4 no-smsip");
+    CHECK_EQ(maskedContact(2, "sip", "192.0.2.2", 0, false, -1), "#2 sip:*@v4 no-smsip");
     CHECK_EQ(maskedContact(3, "sip", "ue.example", 6000, true, 0), "#3 sip:*@name:6000 smsip expires=0");
     CHECK_EQ(maskedContact(4, "", "", 0, false, 600), "#4 ?:*@none no-smsip expires=600");
     CHECK(hasNoIdentity(maskedContact(1, "sip", "2001:db8:1:2::5", 5060, true, 3600)));
-    CHECK(hasNoIdentity(maskedContact(1, "sip", "198.51.100.2", 5060, true, 3600)));
+    CHECK(hasNoIdentity(maskedContact(1, "sip", "192.0.2.2", 5060, true, 3600)));
 }
 
 bool leaksIdentity(const std::string& line) {
@@ -155,7 +157,6 @@ void reginfoReportsOnlyRegistrationFacts() {
              "#2 state=active contacts=1 [active/refreshed expires=1800] contacts-total=3");
     CHECK_EQ(hamelinports::summarizeReginfo("<reginfo><registration></reginfo>"),
              "REGINFO unparsable");
-    CHECK_EQ(hamelinports::summarizeReginfo(std::string(65537, ' ')), "REGINFO unparsable");
     const auto unknown = hamelinports::summarizeReginfo(
             "<reginfo version='001010000000001' state='imei'><registration state='ignored'>"
             "<contact state='ignored' event='ignored' expires='7s'/></registration></reginfo>");
@@ -169,6 +170,107 @@ void reginfoReportsOnlyRegistrationFacts() {
     CHECK(bounded.find("#8 ") != std::string::npos);
     CHECK(bounded.find("#9 ") == std::string::npos);
     CHECK(bounded.find("contacts-total=9 truncated=1") != std::string::npos);
+}
+
+void reginfoGuardsRejectOtherwiseValidDocuments() {
+    using hamelinports::summarizeReginfo;
+    const std::string root = "<reginfo/>";
+    const std::string atCap = root + std::string(64 * 1024 - root.size(), ' ');
+    const char* const empty = "REGINFO version=- state=other regs=0 contacts-total=0";
+    CHECK_EQ(summarizeReginfo(atCap), empty);
+    CHECK_EQ(summarizeReginfo(atCap + " "), "REGINFO unparsable");
+
+    std::string opening = "<reginfo>";
+    std::string closing;
+    for (int i = 1; i < 64; ++i) {
+        opening += "<node>";
+        closing += "</node>";
+    }
+    closing += "</reginfo>";
+    CHECK_EQ(summarizeReginfo(opening + closing), empty);
+    CHECK_EQ(summarizeReginfo(opening + "<node></node>" + closing), "REGINFO unparsable");
+    CHECK_EQ(summarizeReginfo(opening + "<node/>" + closing), "REGINFO unparsable");
+
+    const std::string cdata = "<![CDATA[sip:+12025550123@pcscf01.example.net]]>";
+    CHECK_EQ(summarizeReginfo("<reginfo>" + cdata + "</reginfo>"), empty);
+    CHECK_EQ(summarizeReginfo(cdata + root), "REGINFO unparsable");
+    CHECK_EQ(summarizeReginfo(root + cdata), "REGINFO unparsable");
+}
+
+void hardenedIdentityFormsAreMasked() {
+    using hamelinports::diagnosticText;
+    for (const auto* value : {
+            "abcdef1234567890", "1202/555/0123", "1202_555_0123",
+            "&#49;202&#47;555&#x5f;0123", "&#x31;2025550123",
+            u8"1２0２５5５0１２3", "&#xff11;2025550123",
+            "1202555012312025"}) {
+        CHECK_EQ(scrubIdentities(value), "#");
+        CHECK_EQ(diagnosticText(value), "#");
+    }
+    CHECK_EQ(scrubIdentities("abcde1234567890"), "abcde#");
+    CHECK_EQ(scrubIdentities("abcdef1234567890::"), "#[ip]");
+    CHECK_EQ(diagnosticText("abcdef1234567890::"), "#[ip]");
+    CHECK_EQ(scrubIdentities("ABCDEFABCDEFABC"), "ABCDEFABCDEFABC");
+    CHECK_EQ(scrubIdentities("1 1202555012312025 2"), "#");
+    for (const auto* value : {"urn:uuid:dead-beef", "URN:UUID:dead-beef"}) {
+        CHECK_EQ(scrubIdentities(value), "[redacted]");
+        CHECK_EQ(diagnosticText(value), "[redacted]");
+    }
+    CHECK_EQ(scrubIdentities("spi=abc;SPI = 42;spi-c=12;port-s=13"),
+             "spi=<redacted>;SPI=<redacted>;spi-c=<redacted>;port-s=<redacted>");
+    CHECK_EQ(scrubIdentities("spi=\"abc def\""), "spi=<redacted>");
+    CHECK_EQ(diagnosticText("SPI = opaque"), "SPI=<redacted>");
+    CHECK_EQ(diagnosticText("spi=<opaque>"), "spi=<redacted>");
+    CHECK_EQ(diagnosticText("userIMEI mnc001 3GPPNETWORK text=sip:short short@example.net"),
+             "[redacted] [redacted] [redacted] [redacted] [redacted]");
+}
+
+void bareHostnamesAreMasked() {
+    using hamelinports::diagnosticHeader;
+    for (const auto* name : {"Warning", "Server", "P-Debug-Info"}) {
+        CHECK_EQ(diagnosticHeader(name, "pcscf01.example.net"),
+                 std::string(" ") + name + "=\"[redacted]\"");
+    }
+}
+
+template<typename Format>
+void checkLatency(const char* fixture, const char* operation, Format format) {
+    using namespace std::chrono;
+    try {
+        const auto start = steady_clock::now();
+        const auto result = format();
+        const auto elapsed = steady_clock::now() - start;
+        printf("timing %-13s %-17s %8.3f us\n", fixture, operation,
+               duration<double, std::micro>(elapsed).count());
+        CHECK(elapsed < milliseconds(50));
+        CHECK(!result.empty());
+    } catch (...) {
+        fprintf(stderr, "threw for %s / %s\n", fixture, operation);
+        CHECK(false);
+    }
+}
+
+void longUntrustedTextStaysFast() {
+    using hamelinports::diagnosticHeader;
+    using hamelinports::diagnosticText;
+    using hamelinports::formatSipFailure;
+    const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    for (const auto* fixture : {"letters-2048", "base64-2048", "base64-65536"}) {
+        std::string input(2048, 'z');
+        if (fixture[0] == 'b') {
+            if (std::string(fixture) == "base64-65536") input.resize(64 * 1024);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = alphabet[i % alphabet.size()];
+        }
+        hamelinports::SipFailureFacts facts;
+        facts.method = "MESSAGE";
+        facts.reason = facts.server = input;
+        checkLatency(fixture, "diagnosticText", [&] { return diagnosticText(input); });
+        checkLatency(fixture, "diagnosticHeader", [&] { return diagnosticHeader("Warning", input); });
+        checkLatency(fixture, "scrubIdentities", [&] { return scrubIdentities(input); });
+        checkLatency(fixture, "formatSipFailure", [&] { return formatSipFailure(facts); });
+    }
+    const std::string adversarial = "sip:" + std::string(64 * 1024, ':');
+    checkLatency("colon-65536", "scrubIdentities", [&] { return scrubIdentities(adversarial); });
 }
 
 void sipFinalReportsOnlySafeFacts() {
@@ -201,6 +303,11 @@ void sipFinalReportsOnlySafeFacts() {
     CHECK(line.find(" Warning=\"399") != std::string::npos);
     CHECK(line.find(" Reason=\"SIP;cause=404") != std::string::npos);
     CHECK(line.find(" P-Debug-Info=\"") != std::string::npos);
+    facts.code = 200;
+    CHECK_EQ(hamelinports::formatSipOk(facts),
+             "SIP_OK method=MESSAGE code=200 origin=wire sa=aka local=port-c "
+             "remote=pcscf-port-s transport=UDP via=1");
+    facts.code = 404;
     facts.localPort = facts.refreshPortC;
     facts.remotePort = facts.pcscfPortC;
     CHECK(formatSipFailure(facts).find("sa=refresh local=port-c remote=pcscf-port-c") != std::string::npos);
@@ -212,7 +319,7 @@ void sipFinalReportsOnlySafeFacts() {
     facts.retryAfter.reset();
     CHECK(formatSipFailure(facts).find("origin=local sa=none local=unknown remote=other") != std::string::npos);
     CHECK(formatSipFailure(facts).find("retry-after=-") != std::string::npos);
-    CHECK(hamelinports::diagnosticText(std::string(80, 'a'), 64).size() == 64);
+    CHECK(hamelinports::diagnosticText(std::string(80, 'z'), 64).size() == 64);
     CHECK(hamelinports::diagnosticText("line one\r\nline two").find('\n') == std::string::npos);
     for (const auto* leak : {"001010000000001", "sip:user", "tel:123", "@",
                              "2001:db8::1", "::1", "192.0.2.10", "imei", "mnc001",
@@ -230,7 +337,11 @@ int main() {
     contactsShowFamilyPortAndFeatureTagOnly();
     freeTextDoesNotLeakSeparatedOrUppercaseIdentities();
     reginfoReportsOnlyRegistrationFacts();
+    reginfoGuardsRejectOtherwiseValidDocuments();
+    hardenedIdentityFormsAreMasked();
+    bareHostnamesAreMasked();
     sipFinalReportsOnlySafeFacts();
+    longUntrustedTextStaysFast();
     printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "PASS", gChecks, gFailures);
     return gFailures ? 1 : 0;
 }

@@ -643,7 +643,7 @@ public:
         const int code = response.header(resip::h_StatusLine).statusCode();
         LOGI("AKA handle: entry code=%d hasWWW=%d", code,
              response.exists(resip::h_WWWAuthenticates) ? 1 : 0);
-        if (code >= 300) logFinalFailure(response, code);
+        if (code >= 200) logFinalResponse(response, code);
         if (code != 401 && code != 407) {
             LOGI("AKA handle: not 401/407, deferring to base");
             return resip::ClientAuthManager::handle(userProfile, origRequest, response);
@@ -699,15 +699,15 @@ private:
         return 0;
     }
 
-    void logFinalFailure(const resip::SipMessage& response, int code) const noexcept {
+    void logFinalResponse(const resip::SipMessage& response, int code) const noexcept {
         try {
             const auto method = response.header(resip::h_CSeq).method();
-            if (method == resip::REGISTER) return;
+            const bool success = code < 300;
+            if (success ? method != resip::MESSAGE : method == resip::REGISTER) return;
 
             hamelinports::SipFailureFacts facts;
             facts.method = resip::getMethodName(method).c_str();
             facts.code = code;
-            facts.reason = response.header(resip::h_StatusLine).reason().c_str();
             facts.fromWire = response.isFromWire();
             if (facts.fromWire) {
                 facts.localPort = response.getReceivedTransportTuple().getPort();
@@ -727,10 +727,18 @@ private:
                 if (!vias.empty()) {
                     const auto& top = vias.front();
                     facts.transport = resip::toData(resip::toTransportType(top.transport())).c_str();
-                    facts.received = top.exists(resip::p_received);
-                    facts.rport = top.exists(resip::p_rport);
+                    if (!success) {
+                        facts.received = top.exists(resip::p_received);
+                        facts.rport = top.exists(resip::p_rport);
+                    }
                 }
             }
+            if (success) {
+                LOGI("%s", hamelinports::formatSipOk(facts).c_str());
+                return;
+            }
+
+            facts.reason = response.header(resip::h_StatusLine).reason().c_str();
             facts.recordRoute = response.exists(resip::h_RecordRoutes);
             facts.secServer = response.exists(resip::h_SecurityServers);
             facts.secVerify = response.exists(resip::h_SecurityVerifies);
@@ -742,7 +750,7 @@ private:
                 facts.server = response.header(resip::h_Server).value().c_str();
             LOGW("%s%s", hamelinports::formatSipFailure(facts).c_str(), diagHeaders(response).c_str());
         } catch (...) {
-            LOGW("SIP_FINAL code=%d diagnostics=unreadable", code);
+            if (code >= 300) LOGW("SIP_FINAL code=%d diagnostics=unreadable", code);
         }
     }
 
@@ -3085,8 +3093,8 @@ public:
                    std::unique_ptr<resip::Contents> contents) override {
         const int code = msg.header(resip::h_StatusLine).statusCode();
         const std::string r = msg.header(resip::h_StatusLine).reason().c_str();
-        LOGE("SMS onFailure: %d %s origin=%s PAI=%s%s", code,
-             hamelinports::maskedLogValue(r).c_str(), hamelinports::sipOrigin(msg.isFromWire()),
+        LOGE("SMS onFailure: %d %s PAI=%s%s", code,
+             hamelinports::maskedLogValue(r).c_str(),
              hamelinports::maskedLogValue(paiHost(msg)).c_str(), diagHeaders(msg).c_str());
         int rpMr = -1;
         if (contents) {

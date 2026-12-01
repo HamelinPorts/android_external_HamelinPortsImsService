@@ -19,7 +19,7 @@ NATIVE = ['AKA: REGISTER 2 destination pinned', 'retargeted to %s (outbound-prox
           'public identity set', 'SUBSCRIBE reg fired', 'SIP_TRANSPORT role=CLIENT', 'SIP_TRANSPORT role=SERVER',
           'Via/Contact host:port', 'startRegister submitted:', 'MESSAGE submitted:']
 
-NATIVE += ['SMS onSuccess:', 'SMS onFailure:', 'formatSipFailure(facts)', 'summarizeReginfo(xml)']
+NATIVE += ['SMS onSuccess:', 'SMS onFailure:', 'formatSipFailure(facts)', 'formatSipOk(facts)', 'summarizeReginfo(xml)']
 
 def expressions(text, prefix, markers):
     calls = re.findall(prefix + r'\([\s\S]*?\);', text)
@@ -81,7 +81,7 @@ template<typename... T> void emit(const char* f,T...args){
  if (logged.find("REGISTER failure diagnostics:")==0 || logged.find("SMS on")==0)
   assert(logged.find("P-Debug-Info=")!=std::string::npos);
  if (logged.find("SMS onFailure:")==0)
-  assert(logged.find("origin=local")!=std::string::npos);
+  assert(logged.find("origin=")==std::string::npos);
 }
 #define LOGI(...) emit(__VA_ARGS__)
 #define LOGW(...) emit(__VA_ARGS__)
@@ -110,7 +110,6 @@ struct SipMessage {
 struct Message : resip::SipMessage {
  Message& header(int){return *this;}
  std::string reason(){return secret;}
- bool isFromWire() const {return false;}
 };
 struct Bridge {};
 std::string paiHost(Message&){return secret;}
