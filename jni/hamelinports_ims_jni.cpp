@@ -261,9 +261,8 @@ struct PaniCache {
 };
 
 /* Security-Client value the decorator stamps on REGISTER. The profile's
- * decorator and its per-message clones share it, so a refresh can offer new
- * parameters (TS 33.203 §7.4) without rebuilding the profile; the decorator
- * reads it on the stack thread, a refresh request sets it on another. */
+ * decorator and its per-message clones share it. Each refresh offers fresh
+ * inbound SPIs and a new advertised port-c (TS 33.203 §7.4). */
 class RegisterSecurityClient {
 public:
     explicit RegisterSecurityClient(const resip::Data& registrationOffer)
@@ -970,6 +969,8 @@ public:
         LOGI("REGISTER onSuccess: %d %s", code,
              hamelinports::maskedLogValue(response.header(resip::h_StatusLine).reason().c_str()).c_str());
 
+        LOGI("REGISTER %d Security-Server=%s", code,
+             response.exists(resip::h_SecurityServers) ? "present" : "absent");
         if (onKeepaliveRegistration) onKeepaliveRegistration(response);
 
         /* Capture the handle for the Java-driven refresh: DUM's own
@@ -1035,7 +1036,7 @@ public:
         const bool fromWire = response.isFromWire();
         LOGE("REGISTER onFailure: %d %s retryAfter=%d fromWire=%d",
              code, hamelinports::maskedLogValue(reason).c_str(), retryAfterSec, fromWire ? 1 : 0);
-        logFailureCause(response);
+        LOGW("REGISTER failure diagnostics:%s", hamelinports::maskedLogValue(diagHeaders(response)).c_str());
         upcallDeregistered(code, reason, retryAfterSec, fromWire);
     }
     void onRemoved(resip::ClientRegistrationHandle h,
@@ -1057,30 +1058,6 @@ public:
     }
 
 private:
-    /** Logs the Warning and Reason headers of a failed REGISTER: the
-     *  network's stated cause of the 503s on refresh. They carry no
-     *  credentials (those travel in WWW-Authenticate/Authorization). */
-    static void logFailureCause(const resip::SipMessage& response) {
-        try {
-            if (response.exists(resip::h_Warnings)) {
-                for (const auto& w : response.header(resip::h_Warnings)) {
-                    std::stringstream ws;
-                    w.encode(ws);
-                    LOGW("REGISTER failure Warning: %s", hamelinports::maskedLogValue(ws.str()).c_str());
-                }
-            }
-            if (response.exists(resip::h_Reasons)) {
-                for (const auto& r : response.header(resip::h_Reasons)) {
-                    std::stringstream rs;
-                    r.encode(rs);
-                    LOGW("REGISTER failure Reason: %s", hamelinports::maskedLogValue(rs.str()).c_str());
-                }
-            }
-        } catch (const std::exception& e) {
-            LOGW("REGISTER failure cause unreadable: %s", hamelinports::maskedLogValue(e.what()).c_str());
-        }
-    }
-
     void upcallRegistered(const std::string& associatedUri) {
         if (!bridgeRegListener(mBridge).isSet() || !gIds.registered) return;
         bool attached = false;
@@ -4203,8 +4180,6 @@ public:
             if (mRegisterSecurityClient) {
                 mRegisterSecurityClient->offer(resip::Data(securityClient));
             }
-            LOGI("refreshRegister: requesting refresh via ClientRegistration (%s Security-Client)",
-                 securityClient.empty() ? "registration's" : "new");
             mDum->post(new RegistrationRefreshCommand(mRegHandle, &mRegHandler, livenessOnly));
             return true;
         } catch (const std::exception& e) {

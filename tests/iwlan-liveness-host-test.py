@@ -51,7 +51,14 @@ public class IwlanProbe {
  static class Handler {int posted;void post(Runnable r){posted++;r.run();}List<Runnable> delayed=new ArrayList<>();void removeCallbacksAndMessages(Object t){}void postAtTime(Runnable r,Object t,long at){}void postDelayed(Runnable r,Object t,long delay){delayed.add(r);}
   void drain(){List<Runnable> copy=new ArrayList<>(delayed);delayed.clear();for(Runnable r:copy)r.run();}}
  static class Stack {int keepalives,lastSequence;boolean accepted=true;boolean sendKeepalive(int sequence){keepalives++;lastSequence=sequence;return accepted;}int refreshes;boolean sent=true,lastLiveness;boolean refreshRegister(String s,boolean liveness){refreshes++;lastLiveness=liveness;return sent;}}
- static class Diag {long mNextCheckElapsedMs;int regs,deregs;void onRegistered(int e){regs++;}void onDeregistered(int c,String r){deregs++;}void onRefresh(boolean s){}}
+ enum RefreshSaOutcome {RESERVATION_FAILED, SWITCHED, INSTALL_FAILED}
+ static class SecurityClientOffer {String headerValue(){return "synthetic";}}
+ static class Provider {
+  SecurityClientOffer beginRefresh(Random random){return new SecurityClientOffer();}
+  boolean switchToRefresh(long now){return true;}
+ }
+ Provider mAkaProvider=new Provider();
+ static class Diag {RefreshSaOutcome mLastRefreshSaOutcome;int mRefreshSaSwitched;long mNextCheckElapsedMs;int regs,deregs;void onRegistered(int e){regs++;}void onDeregistered(int c,String r){deregs++;}void onRefresh(boolean s){}}
  static class HamelinPortsCallSession {}
  static class HamelinPortsIncomingCallSession {}
  static class Calls {IwlanProbe owner;int count;void remove(Object s){owner.callActive=--count>0;}}
@@ -74,9 +81,9 @@ public class IwlanProbe {
  Handler mHandler=new Handler();AlarmManager mAlarmManager=new AlarmManager();Stack mStack=new Stack();Object mFallbackExpiry=new Object(),mDelayedRegWork=new Object(),mCheckAlarm=new Object();
  long wakeBound;int fresh,stops,watchdogCancels;
  boolean isCallActive(){return callActive;}void cancelImsPdnWatchdog(){watchdogCancels++;}
- void expireFallbackPending(long now){}void logFreshReason(String trigger,long now){}void logNewSaOutcome(String s){}
+ void expireFallbackPending(long now){}void logFreshReason(String trigger,long now){}void abandonRefresh(int statusCode){}void scheduleRefreshSaRetire(){}void retireRefreshSas(){}
  void acquireWakeLock(long bound,String why){wakeBound=bound;}void releaseWakeLock(String why){}
- String refreshSecurityClient(){return null;}int refreshOverrideSec(){return 0;}int currentRegistrationTech(){return isIwlanIface(mLastBoundIface)?2:0;}int currentModemBridgeRat(){return currentRegistrationTech();}
+ int refreshOverrideSec(){return 0;}int currentRegistrationTech(){return isIwlanIface(mLastBoundIface)?2:0;}int currentModemBridgeRat(){return currentRegistrationTech();}
  void publishState(){publishSnapshot(SystemClock.now);}
  void stopStackAndReleaseSa(){stops++;}
  void startFreshRegistration(String why){fresh++;stopStackAndReleaseSa();mState.beginFresh(SystemClock.now);}
@@ -159,9 +166,9 @@ public class IwlanProbe {
    previous=SystemClock.now;
   }
   check(p.mStack.refreshes==3,"exactly three bounded answered probes");
-  for(int code:new int[]{400,401,403,404,408,423,480,500,600}){
+  for(int code:new int[]{400,403,404,408,423,480,500,600}){
    p=new IwlanProbe(true);p.refresh();p.handleDeregistered(p.mState.generation(),code,"synthetic",0,true);
-   check(p.mState.pathHealth()==RegistrationState.PathHealth.HEALTHY&&p.mState.retryAtMs()<0&&p.fresh==0&&p.stops==0,"any answered liveness response proves path without fresh");
+   check(p.mState.pathHealth()==RegistrationState.PathHealth.HEALTHY&&p.mState.retryAtMs()<0&&p.fresh==0&&p.stops==0,"non-401 liveness response proves path without fresh");
   }
  }
  static void callEnd(){
@@ -241,15 +248,15 @@ MUTATIONS = {
  'wire-503-misclassified': ('reg/IwlanFallbackTracker.java','return !fromWire && (statusCode == 503 || statusCode == 408);','return statusCode == 503 || statusCode == 408;'),
  'RetryAfter-ignored': ('reg/RefreshPolicy.java','retryAfterSec > 0 ? retryAfterSec : DEFAULT_RETRY_AFTER_SEC','DEFAULT_RETRY_AFTER_SEC'),
  'overdue-not-dead': ('ImsRegistrationController.java','markIwlanPathDead(RegistrationState.PathEvent.OUTCOME_TIMEOUT, 0);',';'),
- 'handle-loss-not-dead': ('ImsRegistrationController.java','markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);\n        if (isIwlanIface',';\n        if (isIwlanIface'),
+ 'handle-loss-not-dead': ('ImsRegistrationController.java','markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);\n            if (isIwlanIface',';\n            if (isIwlanIface'),
  'active-retry-replaces-stack': ('ImsRegistrationController.java','if (isCallActive()) {\n                    /* Stopping','if (false) {\n                    /* Stopping'),
  'active-408-failover': ('ImsRegistrationController.java','&& (!isIwlanIface(mLastBoundIface) || !isCallActive())) {','&& true) {'),
  'active-delayed-failover': ('ImsRegistrationController.java', 'if (isIwlanIface(mLastBoundIface) && isCallActive()) {\n                    failTerminally(statusCode, "P-CSCF failover held by active call")', 'if (false) {\n                    failTerminally(statusCode, "P-CSCF failover held by active call")'),
  'non-wakeup-alarm': ('ImsRegistrationController.java','mAlarmManager.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,','mAlarmManager.setWindow(0,'),
  'unbounded-refresh-wakelock': ('reg/RefreshPolicy.java','REFRESH_WAKELOCK_MS = 40_000','REFRESH_WAKELOCK_MS = 400_000'),
  'retry-storm': ('reg/RefreshPolicy.java','REG_MAX_RETRIES = 3','REG_MAX_RETRIES = 300'),
- 'Java-liveness-flag-lost': ('ImsRegistrationController.java','mStack.refreshRegister(refreshSecurityClient(), mState.isLivenessRefresh())','mStack.refreshRegister(refreshSecurityClient(), false)'),
- 'answered-probe-enters-fresh': ('ImsRegistrationController.java','if (fromWire && mState.onLivenessResponse(gen, now, retryAfterSec))','if (false && mState.onLivenessResponse(gen, now, retryAfterSec))'),
+ 'Java-liveness-flag-lost': ('ImsRegistrationController.java','mStack.refreshRegister(offer.headerValue(), mState.isLivenessRefresh())','mStack.refreshRegister(offer.headerValue(), false)'),
+ 'answered-probe-enters-fresh': ('ImsRegistrationController.java','if (fromWire && statusCode != 401 && mState.onLivenessResponse(gen, now, retryAfterSec))','if (false && mState.onLivenessResponse(gen, now, retryAfterSec))'),
  'probe-rate-unbounded': ('reg/RefreshPolicy.java','Math.max(period * 750L, floorMs)','0L'),
  'probe-RetryAfter-ignored': ('reg/RefreshPolicy.java','Math.max(0L, retryAfterSec) * 1000L','0L'),
  'probe-extends-lease': ('reg/RegistrationState.java','scheduleProbe(nowMs, retryAfterSec);','mRegOkMs = nowMs; scheduleProbe(nowMs, retryAfterSec);'),

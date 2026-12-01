@@ -74,6 +74,7 @@ void warningReasonDebugInfoCarryNoIdentity() {
         "Q.850;cause=21;text=\"tel:+12025550123 barred\"",
         "SMS-over-IP barred; imsi=001010123456789; msisdn=12025550123",
         "sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
+        "P-Debug-Info: impu=sip:alice@ims.example;imsi=001010123456789;ue=[2001:db8:1:2::1]",
     };
     for (const auto& h : headers) {
         const std::string s = scrubIdentities(h);

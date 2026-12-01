@@ -13,9 +13,10 @@ template<class... Args> void collect(const char* f,Args... args){char b[1024];sn
 #define LOGW collect
 #define LOGE collect
 INSPECT_FUNCTION
+std::string diagHeaders(const resip::SipMessage&) { return " synthetic diagnostics"; }
 struct HandlerSpy {
  bool mLivenessOnly=false;std::function<bool(const resip::SipMessage&)> securityRejected;std::string last;int status=0;
- void logFailureCause(const resip::SipMessage&){}
+
  void upcallDeregistered(int c,const std::string& r,int,bool){status=c;last=r;}
  ON_FAILURE
 };

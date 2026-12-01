@@ -7,16 +7,110 @@ p=argparse.ArgumentParser();p.add_argument('--mutants',action='store_true');a=p.
 stubs={
 'android/util/Log.java':'''package android.util;public class Log {public static String all="";public static int i(String t,String m){all+=m;return 0;}public static int w(String t,String m){all+=m;return 0;}public static int e(String t,String m){all+=m;return 0;}}''',
 'android/content/Context.java':'''package android.content;public class Context {public android.net.IpSecManager manager=new android.net.IpSecManager();public <T>T getSystemService(Class<T> c){return c.cast(manager);}}''',
-'android/net/IpSecAlgorithm.java':'''package android.net;public class IpSecAlgorithm {public static final String AUTH_HMAC_MD5="md5",AUTH_HMAC_SHA1="sha1";public byte[] key;public IpSecAlgorithm(String alg,byte[] key,int trunc){if(trunc!=96||key.length!=(alg.equals("sha1")?20:16))throw new AssertionError("algorithm");this.key=key.clone();}}''',
-'android/net/IpSecManager.java':'''package android.net;import java.util.*;import java.net.*;public class IpSecManager {public static int actions,failAt=-1,closeThrow=-1,serial;public static ArrayList<SecurityParameterIndex> spis=new ArrayList<>();public static ArrayList<IpSecTransform> transforms=new ArrayList<>();public static void step(){if(++actions==failAt)throw new IllegalStateException("injected");}public static void reset(){actions=0;failAt=-1;closeThrow=-1;serial=0;spis.clear();transforms.clear();}public static class SecurityParameterIndex implements AutoCloseable {int spi,id;public boolean closed;SecurityParameterIndex(int s){spi=s;id=serial++;spis.add(this);}public int getSpi(){return spi;}public void close(){closed=true;if(id==closeThrow)throw new IllegalStateException("close");}}public SecurityParameterIndex allocateSecurityParameterIndex(InetAddress a){step();return new SecurityParameterIndex(2000000+serial);}public SecurityParameterIndex allocateSecurityParameterIndex(InetAddress a,int requested){step();if(requested==0)throw new AssertionError("zero");return new SecurityParameterIndex(requested);}}''',
-'android/net/IpSecTransform.java':'''package android.net;import android.content.Context;import java.net.*;public class IpSecTransform implements AutoCloseable {public boolean closed;public void close(){closed=true;}public static class Builder {public Builder(Context c){}public Builder setAuthentication(IpSecAlgorithm a){return this;}public IpSecTransform buildTransportModeTransform(InetAddress a,IpSecManager.SecurityParameterIndex s){IpSecManager.step();IpSecTransform t=new IpSecTransform();IpSecManager.transforms.add(t);return t;}}}''',
-'org/hamelinports/ims/auth/AkaHelper.java':'''package org.hamelinports.ims.auth;import android.content.Context;public class AkaHelper {public static class Challenge {public byte[] rand,autn;public int spiC,spiS,portC,portS;public String alg;}public static class AkaResult {public byte[] res=new byte[8],ck=new byte[16],ik=new byte[16];}public static AkaResult runUsimAka(Context c,Challenge h){return new AkaResult();}}''',
-'org/hamelinports/ims/net/EspRoutingFix.java':'''package org.hamelinports.ims.net;public class EspRoutingFix {public static int adds,removes;public static boolean fail;public static void addRule(String x){}public static void removeRule(String x){}public static void addXfrmPolicy(int s,String a,String b,int c,int d,int e,int f,int g,int h){adds++;if(fail)throw new IllegalStateException("policy");}public static void removeXfrmPolicy(int s,String a,String b,int c,int d,int e,int f){removes++;}}'''
+'android/net/IpSecAlgorithm.java':'''package android.net;public class IpSecAlgorithm {public static final String AUTH_HMAC_MD5="md5",AUTH_HMAC_SHA1="sha1";public static IpSecAlgorithm last;public byte[] key;public IpSecAlgorithm(String alg,byte[] key,int trunc){if(trunc!=96||key.length!=(alg.equals("sha1")?20:16))throw new AssertionError("algorithm");if(IpSecManager.traceBuilders)IpSecManager.step();this.key=key.clone();last=this;}}''',
+'android/net/IpSecManager.java':'''package android.net;import java.util.*;import java.net.*;public class IpSecManager {public static boolean traceBuilders;public static int actions,failAt=-1,closeThrow=-1,serial;public static ArrayList<SecurityParameterIndex> spis=new ArrayList<>();public static ArrayList<IpSecTransform> transforms=new ArrayList<>();public static void step(){if(++actions==failAt)throw new IllegalStateException("injected");}public static void reset(){traceBuilders=false;actions=0;failAt=-1;closeThrow=-1;serial=0;spis.clear();transforms.clear();}public static class SecurityParameterIndex implements AutoCloseable {int spi,id;public boolean closed;SecurityParameterIndex(int s){spi=s;id=serial++;spis.add(this);}public int getSpi(){return spi;}public void close(){if(closed)throw new AssertionError("closed twice");closed=true;if(id==closeThrow)throw new IllegalStateException("close");}}public SecurityParameterIndex allocateSecurityParameterIndex(InetAddress a){step();return new SecurityParameterIndex(2000000+serial);}public SecurityParameterIndex allocateSecurityParameterIndex(InetAddress a,int requested){step();if(requested==0)throw new AssertionError("zero");return new SecurityParameterIndex(requested);}}''',
+'android/net/IpSecTransform.java':'''package android.net;import android.content.Context;import java.net.*;public class IpSecTransform implements AutoCloseable {public boolean closed;public void close(){if(closed)throw new AssertionError("closed twice");closed=true;}public static class Builder {public Builder(Context c){if(IpSecManager.traceBuilders)IpSecManager.step();}public Builder setAuthentication(IpSecAlgorithm a){if(IpSecManager.traceBuilders)IpSecManager.step();return this;}public IpSecTransform buildTransportModeTransform(InetAddress a,IpSecManager.SecurityParameterIndex s){IpSecManager.step();IpSecTransform t=new IpSecTransform();IpSecManager.transforms.add(t);return t;}}}''',
+'org/hamelinports/ims/auth/AkaHelper.java':'''package org.hamelinports.ims.auth;import android.content.Context;public class AkaHelper {public static class Challenge {public byte[] rand,autn;public int spiC,spiS,portC,portS;public String alg;}public static class AkaResult {public byte[] res=new byte[8],ck=new byte[16],ik=new byte[16];}public static AkaResult runUsimAka(Context c,Challenge h){AkaResult result=new AkaResult();result.ik[0]=42;return result;}}''',
+'org/hamelinports/ims/net/EspRoutingFix.java':'''package org.hamelinports.ims.net;public class EspRoutingFix {public static int adds,removes,ruleRemoves;public static boolean fail;public static void addRule(String x){}public static void removeRule(String x){ruleRemoves++;}public static void addXfrmPolicy(int s,String a,String b,int c,int d,int e,int f,int g,int h){adds++;if(fail)throw new IllegalStateException("policy");}public static void removeXfrmPolicy(int s,String a,String b,int c,int d,int e,int f){removes++;}}'''
 }
 program='''import org.hamelinports.ims.net.*;import org.hamelinports.ims.sip.*;import org.hamelinports.ims.reg.*;import android.net.*;import android.content.*;import java.net.*;import java.util.*;
 public class SecurityRegistrationTest {
  static void check(boolean b){if(!b)throw new AssertionError("security registration");}
  static void closed(){for(var x:IpSecManager.spis)check(x.closed);for(var x:IpSecManager.transforms)check(x.closed);}
+ static void pairClosed(int spiIndex,int transformIndex,boolean closed) {
+  for(int i=0;i<2;i++) {
+   check(IpSecManager.spis.get(spiIndex+i).closed==closed);
+   check(IpSecManager.transforms.get(transformIndex+i).closed==closed);
+  }
+ }
+ static void refreshLifecycle(Context ctx,InetAddress local) throws Exception {
+  IpSecManager.reset();
+  EspRoutingFix.fail=false;
+  var reservation=IpsecHelper.reserveInbound(ctx,local,null);
+  var base=SecurityClientOffer.initial(new Random(5))
+      .withReservedSpis(reservation.inSpi.getSpi(),reservation.inSpiS.getSpi());
+  var provider=new HamelinPortsAkaProviderImpl(ctx,0,base,local,local,"synthetic",reservation);
+  Random random=new Random(6);
+  try {provider.beginRefresh(random);throw new AssertionError("refresh before AKA");}
+  catch(IllegalStateException e){check("IPSEC_REFRESH_WITHOUT_SA".equals(e.getMessage()));}
+  check(IpSecManager.spis.size()==2 && IpSecManager.transforms.isEmpty());
+  var aka=provider.onAuthChallenge(new byte[16],new byte[16],60000,60001,6200,6201,"hmac-sha-1-96");
+  check(aka!=null);
+  Arrays.fill(aka.ik,(byte)0);
+  int policyAdds=EspRoutingFix.adds;
+  check(!provider.switchToRefresh(50));
+  var first=provider.beginRefresh(random);
+  check(IpSecManager.spis.size()==6 && IpSecManager.transforms.size()==4);
+  check(first.spiC==IpSecManager.spis.get(4).getSpi() && first.spiS==IpSecManager.spis.get(5).getSpi());
+  check(provider.switchToRefresh(100));
+  check(IpSecManager.spis.size()==6 && IpSecManager.transforms.size()==6);
+  check(IpSecAlgorithm.last.key.length==20 && IpSecAlgorithm.last.key[0]==42);
+  check(provider.nextRefreshRetireAtMs()==-1);
+  Random repeatLastPort=new Random() {
+   int draws;
+   @Override public int nextInt(int bound) {return draws++==0?(first.portC-7101)/2:super.nextInt(bound);}
+  };
+  var second=provider.beginRefresh(repeatLastPort);
+  check(second.portC!=first.portC && second.portC!=base.portC && second.portS==base.portS);
+  check(provider.switchToRefresh(200));
+  check(IpSecManager.spis.size()==8 && IpSecManager.transforms.size()==8);
+  check(EspRoutingFix.adds==policyAdds);
+  long due=200+HamelinPortsAkaProviderImpl.REFRESH_SA_DRAIN_MS;
+  check(provider.nextRefreshRetireAtMs()==due);
+  check(provider.retireRefreshSas(due-1,false)==0);
+  check(provider.retireRefreshSas(due,true)==0);
+  pairClosed(4,4,false);
+  check(provider.retireRefreshSas(due,false)==1);
+  pairClosed(4,4,true);
+  pairClosed(0,0,false);
+  pairClosed(2,2,false);
+  pairClosed(6,6,false);
+  check(provider.nextRefreshRetireAtMs()==-1);
+  provider.beginRefresh(random);
+  provider.beginRefresh(random);
+  check(IpSecManager.spis.get(8).closed && IpSecManager.spis.get(9).closed);
+  check(provider.abandonRefresh() && !provider.abandonRefresh());
+  check(IpSecManager.spis.get(10).closed && IpSecManager.spis.get(11).closed);
+
+  // The algorithm constructor and both builders (construction, auth, transform).
+  IpSecManager.traceBuilders=true;
+  for(int step=1;step<=7;step++){
+   IpSecManager.failAt=-1;
+   int spiIndex=IpSecManager.spis.size(), transformIndex=IpSecManager.transforms.size();
+   provider.beginRefresh(random);
+   IpSecManager.failAt=IpSecManager.actions+step;
+   check(!provider.switchToRefresh(due+1));
+   check(!provider.abandonRefresh());
+   check(IpSecManager.spis.get(spiIndex).closed && IpSecManager.spis.get(spiIndex+1).closed);
+   for(var transform:IpSecManager.transforms.subList(transformIndex,IpSecManager.transforms.size()))
+    check(transform.closed);
+   pairClosed(6,6,false);
+   check(provider.nextRefreshRetireAtMs()==-1);
+  }
+  IpSecManager.failAt=-1;
+  int spiIndex=IpSecManager.spis.size();
+  try {
+   provider.beginRefresh(new Random() {
+    @Override public int nextInt(int bound){return (base.portC-7101)/2;}
+   });
+   throw new AssertionError("port selection must fail");
+  } catch(IllegalStateException e){check("SECURITY_PORT_SELECTION_EXHAUSTED".equals(e.getMessage()));}
+  check(IpSecManager.spis.get(spiIndex).closed && IpSecManager.spis.get(spiIndex+1).closed);
+
+  // Close while there are pending, active and retiring resources.
+  provider.beginRefresh(random);
+  check(provider.switchToRefresh(due+2));
+  provider.beginRefresh(random);
+  int policyRemoves=EspRoutingFix.removes, ruleRemoves=EspRoutingFix.ruleRemoves;
+  provider.close(false);
+  closed();
+  check(!provider.switchToRefresh(due+3) && provider.nextRefreshRetireAtMs()==-1);
+  provider.close();
+  check(EspRoutingFix.removes==policyRemoves+1 && EspRoutingFix.ruleRemoves==ruleRemoves);
+  for(var spi:IpSecManager.spis)
+   check(!android.util.Log.all.contains(Integer.toUnsignedString(spi.getSpi())));
+ }
+
  public static void main(String[] args)throws Exception {
   Context ctx=new Context();InetAddress local=InetAddress.getLoopbackAddress();
   SecurityClientOffer prev=null;
@@ -34,12 +128,13 @@ public class SecurityRegistrationTest {
   IpSecManager.reset();reservation=IpsecHelper.reserveInbound(ctx,local,null);var offer=SecurityClientOffer.initial(new Random(4)).withReservedSpis(reservation.inSpi.getSpi(),reservation.inSpiS.getSpi());
   var provider=new HamelinPortsAkaProviderImpl(ctx,0,offer,local,local,"synthetic",reservation);EspRoutingFix.fail=true;
   check(provider.onAuthChallenge(new byte[16],new byte[16],60000,60001,6200,6201,"hmac-md5-96")==null);closed();check(EspRoutingFix.removes==1);provider.close();
+  refreshLifecycle(ctx,local);
   var budget=new RefreshPolicy.SecurityRetryBudget();RegistrationState state=new RegistrationState();state.setRunning(true);long now=1000;state.beginFresh(now);long[] delays={2000,8000,30000};
   for(long delay:delays){check(budget.next(now,0)==delay);state.scheduleSecurityRetry(now,delay);check(RefreshPolicy.decide(state,now+delay-1)==RefreshPolicy.Action.REARM);check(RefreshPolicy.decide(state,now+delay)==RefreshPolicy.Action.FRESH);now+=delay;state.beginFresh(now);}
   check(budget.next(now,0)==-1);state.scheduleLongTail(now);check(RefreshPolicy.decide(state,now+1000)==RefreshPolicy.Action.REARM);check(RefreshPolicy.decide(state,now+1800000)==RefreshPolicy.Action.FRESH);
   budget.success();check(budget.next(now,9)==9000);check(budget.attempts()==1);
   check(!android.util.Log.all.contains("60000")&&!android.util.Log.all.contains("2000000"));
-  System.out.println("PASS security_registration reservations=OWNED rollback=ALL_FAILURE_STEPS retry=2_8_30 bounded=3 unsigned=VALID logs=ENUM_COUNTS");
+  System.out.println("PASS security_registration reservations=OWNED rollback=ALL_FAILURE_STEPS retry=2_8_30 bounded=3 unsigned=VALID logs=ENUM_COUNTS refresh=SWITCH_RETIRE_ABANDON_CLOSE");
  }
 }'''
 files=['net/IntegrityAlgorithm.java','net/IpsecHelper.java','sip/SecurityClientOffer.java','sip/HamelinPortsAkaProviderImpl.java','sip/AkaProvider.java','sip/AkaResult.java','reg/RefreshPolicy.java','reg/RegistrationState.java','reg/RegistrationSnapshot.java','reg/OutgoingGate.java']
@@ -57,6 +152,18 @@ def run(mutation=None):
 s=run();assert s.returncode==0,s.stderr;print(s.stdout,end='')
 if a.mutants:
  cases=[('reservation-leak','IpsecHelper.java','if(!keep)result.close();','if(false)result.close();'),('partial-sa-leak','IpsecHelper.java','if(!committed)result.close();','if(false)result.close();'),('close-skip-rest','IpsecHelper.java','Log.w(TAG,"IPSEC_CLEANUP outcome=RESOURCE_CLOSE_FAILED");','throw new IllegalStateException();'),('reservation-unbound','IpsecHelper.java','result.inSpi.getSpi()!=ueSpiC','false'),('retry-infinite','RefreshPolicy.java','if(used>=DELAYS.length)return -1;','if(used>=DELAYS.length)used=0;'),('retry-floor-restored','RegistrationState.java','mSecurityRetryPending?0:RefreshPolicy.freshFloorMs(mLastFreshMs)','RefreshPolicy.freshFloorMs(mLastFreshMs)'),('unsigned-signed','SecurityClientOffer.java','Integer.toUnsignedString(spiC)','Integer.toString(spiC)')]
+ cases += [
+  ('abandon-leaks','HamelinPortsAkaProviderImpl.java','mPendingRefresh.close();',''),
+  ('retire-during-call','HamelinPortsAkaProviderImpl.java','if (callActive) return 0;',''),
+  ('drain-ignored','HamelinPortsAkaProviderImpl.java','if (nowMs >= refresh.notBeforeMs)','if (true)'),
+  ('switch-skips-retirement','HamelinPortsAkaProviderImpl.java',
+   'mRetiringRefreshes.add(new RetiringRefresh(mActiveRefresh, nowMs + REFRESH_SA_DRAIN_MS));',''),
+  ('close-leaks-active','HamelinPortsAkaProviderImpl.java','mActiveRefresh.close();',''),
+  ('close-leaks-retiring','HamelinPortsAkaProviderImpl.java',
+   'for (RetiringRefresh refresh : mRetiringRefreshes) refresh.pair.close();',''),
+  ('install-leaks-partial-pair','IpsecHelper.java','if (!committed) reservation.close();',''),
+  ('key-aliased','HamelinPortsAkaProviderImpl.java','mRefreshIk = aka.ik.clone();','mRefreshIk = aka.ik;'),
+ ]
  for label,file,before,after in cases:
-  s=run((file,before,after));assert s.returncode!=0,label
+  s=run((file,before,after));assert s.returncode!=0 and ("AssertionError" in s.stderr or label=="close-skip-rest"),(label,s.stderr)
  print(json.dumps(dict(result='PASS',mutants_killed=len(cases))))

@@ -42,27 +42,31 @@ public final class SecurityClientOffer {
         }
         throw new IllegalStateException("SECURITY_PORT_SELECTION_EXHAUSTED");
     }
-    public SecurityClientOffer withReservedSpis(int c,int s) {
-        if(Integer.toUnsignedLong(c)<256 || Integer.toUnsignedLong(s)<256 || c==s)
-            throw new IllegalArgumentException("SECURITY_SPI_INVALID");
-        return new SecurityClientOffer(c,s,portC,portS);
+    public SecurityClientOffer withReservedSpis(int c, int s) {
+        validateSpis(c, s);
+        return new SecurityClientOffer(c, s, portC, portS);
     }
 
-    /**
-     * The offer of a re-registration over this offer's SAs (TS 33.203 §7.4):
-     * new SPIs that collide with neither of this offer's, a new port-c and the
-     * same port-s.
-     */
-    public SecurityClientOffer forReRegistration(Random random) {
-        int newSpiC;
-        do {
-            newSpiC = SPI_MIN + random.nextInt(SPI_RANGE);
-        } while (usesSpi(newSpiC) || usesSpi(newSpiC + 1));
-        int newPortC;
-        do {
-            newPortC = PORT_BASE + random.nextInt(PORT_PAIRS) * 2 + 1;
-        } while (newPortC == portC);
-        return new SecurityClientOffer(newSpiC, newSpiC + 1, newPortC, portS);
+    private static void validateSpis(int c, int s) {
+        if (Integer.toUnsignedLong(c) < 256 || Integer.toUnsignedLong(s) < 256 || c == s) {
+            throw new IllegalArgumentException("SECURITY_SPI_INVALID");
+        }
+    }
+
+    /** Re-registration over this offer's SAs (TS 33.203 §7.4), with reserved SPIs. */
+    public SecurityClientOffer forReRegistration(Random random, int spiC, int spiS,
+            int avoidPortC) {
+        validateSpis(spiC, spiS);
+        if (usesSpi(spiC) || usesSpi(spiS)) {
+            throw new IllegalArgumentException("SECURITY_SPI_INVALID");
+        }
+        for (int i = 0; i < 64; i++) {
+            int newPortC = PORT_BASE + random.nextInt(PORT_PAIRS) * 2 + 1;
+            if (newPortC != portC && newPortC != avoidPortC) {
+                return new SecurityClientOffer(spiC, spiS, newPortC, portS);
+            }
+        }
+        throw new IllegalStateException("SECURITY_PORT_SELECTION_EXHAUSTED");
     }
 
     public boolean usesSpi(int spi) {

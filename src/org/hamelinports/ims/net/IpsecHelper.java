@@ -50,24 +50,46 @@ public final class IpsecHelper {
                 throw new IllegalArgumentException("IPSEC_SERVER_SPI_INVALID");
             if(result.inSpi==null || result.inSpiS==null || result.inSpi.getSpi()!=ueSpiC || result.inSpiS.getSpi()!=ueSpiS)
                 throw new IllegalArgumentException("IPSEC_RESERVATION_MISMATCH");
-            if (integrity == null) throw new IllegalArgumentException("IPSEC_ALGORITHM_UNSUPPORTED");
-            byte[] key = integrity.espKey(ik);
-            IpSecAlgorithm auth;
-            try {
-                auth = new IpSecAlgorithm(ipSecName(integrity), key,
-                        IntegrityAlgorithm.TRUNCATION_BITS);
-            } finally {
-                Arrays.fill(key, (byte) 0);
-            }
+            IpSecAlgorithm auth = authentication(ik, integrity);
             IpSecManager ism=ctx.getSystemService(IpSecManager.class);
             result.outSpi=ism.allocateSecurityParameterIndex(peer,serverSpiS);
             result.outTransform=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(local,result.outSpi);
-            result.inTransform=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(peer,result.inSpi);
-            result.inTransformS=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(peer,result.inSpiS);
+            buildInbound(ctx, peer, auth, result);
             result.outSpiS=ism.allocateSecurityParameterIndex(peer,serverSpiC);
             result.outTransformS=new IpSecTransform.Builder(ctx).setAuthentication(auth).buildTransportModeTransform(local,result.outSpiS);
             committed=true;Log.i(TAG,"IPSEC_SETUP outcome=COMPLETE sa_count=4");return result;
         } finally {if(!committed)result.close();}
+    }
+
+    public static void installInbound(Context ctx, InetAddress peer, byte[] ik,
+            IntegrityAlgorithm integrity, IpsecResult reservation) throws Exception {
+        boolean committed = false;
+        try {
+            buildInbound(ctx, peer, authentication(ik, integrity), reservation);
+            Log.i(TAG, "IPSEC_SETUP outcome=COMPLETE sa_count=2");
+            committed = true;
+        } finally {
+            if (!committed) reservation.close();
+        }
+    }
+
+    private static void buildInbound(Context ctx, InetAddress peer, IpSecAlgorithm auth,
+            IpsecResult result) throws Exception {
+        result.inTransform = new IpSecTransform.Builder(ctx).setAuthentication(auth)
+                .buildTransportModeTransform(peer, result.inSpi);
+        result.inTransformS = new IpSecTransform.Builder(ctx).setAuthentication(auth)
+                .buildTransportModeTransform(peer, result.inSpiS);
+    }
+
+    private static IpSecAlgorithm authentication(byte[] ik, IntegrityAlgorithm integrity) {
+        if (integrity == null) throw new IllegalArgumentException("IPSEC_ALGORITHM_UNSUPPORTED");
+        byte[] key = integrity.espKey(ik);
+        try {
+            return new IpSecAlgorithm(ipSecName(integrity), key,
+                    IntegrityAlgorithm.TRUNCATION_BITS);
+        } finally {
+            Arrays.fill(key, (byte) 0);
+        }
     }
 
     private static String ipSecName(IntegrityAlgorithm integrity) {
