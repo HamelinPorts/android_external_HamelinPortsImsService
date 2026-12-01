@@ -176,24 +176,31 @@ public final class HamelinPortsAkaProviderImpl
         }
     }
 
-    public synchronized boolean switchToRefresh(long nowMs) {
+    /** Returns the number of early retirements, or -1 if the new pair could not be installed. */
+    public synchronized int switchToRefresh(long nowMs) {
         IpsecHelper.IpsecResult pending = mPendingRefresh;
         SecurityClientOffer offer = mPendingRefreshOffer;
-        if (pending == null) return false;
+        if (pending == null) return -1;
         mPendingRefresh = null;
         mPendingRefreshOffer = null;
         try {
             IpsecHelper.installInbound(mContext, mPcscf, mRefreshIk, mRefreshAlgorithm, pending);
         } catch (Exception e) {
             pending.close();
-            return false;
+            return -1;
         }
         if (mActiveRefresh != null) {
             mRetiringRefreshes.add(new RetiringRefresh(mActiveRefresh, nowMs + REFRESH_SA_DRAIN_MS));
         }
         mActiveRefresh = pending;
         mActiveRefreshOffer = offer;
-        return true;
+        // The P-CSCF uses the AKA, newest or previous pair, so close older pairs to avoid exhausting the per-UID IPsec quota.
+        int retired = 0;
+        while (mRetiringRefreshes.size() > 1) {
+            mRetiringRefreshes.remove(0).pair.close();
+            retired++;
+        }
+        return retired;
     }
 
     public synchronized boolean abandonRefresh() {

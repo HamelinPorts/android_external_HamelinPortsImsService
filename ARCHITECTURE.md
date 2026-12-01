@@ -388,7 +388,9 @@ port-s. On 200 OK, the provider installs the inbound pair with the AKA
 integrity key and algorithm. The stack keeps its existing transport, ports,
 outbound SAs and policies. The AKA SA set lasts until a fresh registration.
 Each replaced refresh pair drains for 32 seconds and is retired when no
-call is on the stack.
+call is on the stack. Only the newest replaced pair is kept: accepting a
+refresh closes older ones at once, even during a call, so at most three
+inbound pairs exist and a long call cannot exhaust the per-UID IPsec quota.
 
 When the stack stops, the pending refresh reservation is released at once.
 The provider's installed SAs and policies drain for three seconds so TCP

@@ -58,7 +58,7 @@ class Probe {
         assert result.returncode==0 or b'AssertionError' in result.stderr, 'unexpected Java failure'
         return result.returncode
 
-def native_run(calls, helper=None):
+def native_run(calls, diagnostics, helper=None):
     with tempfile.TemporaryDirectory(prefix='ims-log-native-') as tmp:
         path = Path(tmp)
         text = '''#include "sip_log_redact.h"
@@ -68,13 +68,37 @@ def native_run(calls, helper=None):
 #include <stdexcept>
 #include <vector>
 const std::string secret="private-canary";
-template<typename... T> void emit(const char* f,T...args){char out[2048];std::snprintf(out,sizeof(out),f,args...);std::string logged(out);for (const auto& value : {secret, std::string("001010123456789"), std::string("2001:db8::1")}) assert(logged.find(value)==std::string::npos);}
+template<typename... T> void emit(const char* f,T...args){
+ char out[2048];
+ std::snprintf(out,sizeof(out),f,args...);
+ std::string logged(out);
+ for (const auto& value : {secret, std::string("001010123456789"), std::string("2001:db8::1")})
+  assert(logged.find(value)==std::string::npos);
+ if (logged.find("REGISTER failure diagnostics:")==0)
+  assert(logged.find("P-Debug-Info=")!=std::string::npos);
+}
 #define LOGI(...) emit(__VA_ARGS__)
 #define LOGW(...) emit(__VA_ARGS__)
 #define LOGE(...) emit(__VA_ARGS__)
 struct Env {void ExceptionDescribe(){emit("%s",secret.c_str());}};
 struct Transport {unsigned getKey(){return 1;}};
-namespace resip {const int h_StatusLine=1;}
+namespace resip {
+const int h_StatusLine=1,h_Warnings=2,h_Reasons=3;
+struct ExtensionHeader {explicit ExtensionHeader(const char*) {}};
+struct HeaderValue {
+ std::string text;
+ void encode(std::ostream& out) const {out << text;}
+ const std::string& value() const {return text;}
+};
+struct SipMessage {
+ bool exists(int) const {return false;}
+ bool exists(const ExtensionHeader&) const {return true;}
+ std::vector<HeaderValue> header(int) const {return {};}
+ std::vector<HeaderValue> header(const ExtensionHeader&) const {
+  return {{"impu=sip:" + secret + "@ims.example;imsi=001010123456789;ue=[2001:db8::1]"}};
+ }
+};
+}
 struct Message {Message& header(int){return *this;}std::string reason(){return secret;}};
 struct Bridge {};
 std::string paiHost(Message&){return secret;}
@@ -85,6 +109,7 @@ std::string diagHeaders(Message&){
 std::string maskedContacts(Message&){return secret;}
 std::string bridgeLastMtPai(Bridge*){return secret;}
 std::string bridgeLastMtCallId(Bridge*){return secret;}
+''' + diagnostics + '''
 int main(){
 std::string mPcscfHost=secret,pcscfUri=secret,uri=secret,localIp=secret,hp=secret,impuUri=secret,domain=secret,pcscfHost=secret,targetUri=secret;
 std::string algStr=secret,alg=secret,reason=secret,r=secret;
@@ -95,7 +120,10 @@ bool hasAlg=true,fromWire=true,submitReport=false;long serverSpiC=1,serverSpiS=2
 int code=500,retryAfterSec=1,serverPortC=1;
 unsigned mPortCTransportKey=1;int serverPortS=2,portC=3,portS=4,pcscfCleartextPort=5;
 Transport transport;auto tC=&transport;auto tS=&transport;std::vector<char> body(3);
-''' + '\n'.join(calls) + '''
+''' + '\n'.join(
+    '{ const resip::SipMessage response; ' + call + ' }'
+    if 'REGISTER failure diagnostics:' in call else call for call in calls
+) + '''
 assert(hamelinports::maskedLogValue(secret)=="<redacted>");
 assert(hamelinports::maskedLogValue("7")=="<redacted>");
 assert(hamelinports::maskedLogValue("")=="<empty>");
@@ -113,8 +141,10 @@ def main():
     native_source=(APP / 'jni/hamelinports_ims_jni.cpp').read_text()
     reg_handler = native_source[native_source.index('class HamelinPortsRegHandler'):]
     failure = reg_handler[reg_handler.index('void onFailure('):reg_handler.index('void onRemoved(')]
-    assert 'LOGW("REGISTER failure diagnostics:%s", hamelinports::maskedLogValue(diagHeaders(response)).c_str());' in failure
-    native = expressions(native_source, r'LOG[IEW]', NATIVE)
+    register_line, = expressions(failure, r'LOGW', ['REGISTER failure diagnostics:'])
+    start = native_source.index('std::string diagHeaders(')
+    diagnostics = native_source[start:native_source.index('\n}\n', start) + 2]
+    native = expressions(native_source, r'LOG[IEW]', NATIVE) + [register_line]
     native += [call for call in re.findall(r'LOG[IEW]\([\s\S]*?\);',native_source)
                if 'hamelinports::maskedLogValue' in call and call not in native]
     assert 'ExceptionDescribe' not in native_source, 'raw JNI exception diagnostics remain'
@@ -122,8 +152,16 @@ def main():
     assert len(callback_logs)==12, 'JNI diagnostic fixture drift'
     native+=callback_logs
     helper = (SRC / 'LogPrivacy.java').read_text()
-    assert java_run(java, helper) == native_run(native) == 0
+    assert java_run(java, helper) == native_run(native, diagnostics) == 0
     controls = 0
+    unchecked = diagnostics.replace('hamelinports::scrubIdentities(value)', 'value')
+    assert unchecked != diagnostics and native_run(native, unchecked) != 0, 'REGISTER scrub bypass survived'
+    print('CAUGHT REGISTER diagnostic scrub bypass')
+    masked = register_line.replace('diagHeaders(response)', 'hamelinports::maskedLogValue(diagHeaders(response))')
+    assert masked != register_line
+    assert native_run([masked], diagnostics) != 0, 'fully masked REGISTER diagnostic survived'
+    print('CAUGHT fully masked REGISTER diagnostic')
+    controls += 2
     for lang, calls, marker in [('Java', java, 'LogPrivacy.mask('),
                                  ('native', native, 'hamelinports::maskedLogValue(')]:
         for index, call in enumerate(calls):
@@ -138,7 +176,7 @@ def main():
                     if not value.endswith(('.c_str()','.what()')):value+=' .c_str()'
                 mutant = calls.copy()
                 mutant[index] = call[:start] + value + call[end:]
-                code = java_run(mutant, helper) if lang == 'Java' else native_run(mutant)
+                code = java_run(mutant, helper) if lang == 'Java' else native_run(mutant, diagnostics)
                 assert code != 0, 'unmasked log mutation survived'
                 controls += 1
                 print('CAUGHT ' + lang + ' structured log ' + str(index)+':'+str(cursor))
@@ -147,13 +185,13 @@ def main():
     controls += 1
     print('CAUGHT Java shared mask bypass')
     native_helper=(APP / 'jni/sip_log_redact.h').read_text()
-    assert native_run(native,native_helper.replace('return value.empty() ? "<empty>" : "<redacted>";', 'return value;'))!=0
+    assert native_run(native,diagnostics,native_helper.replace('return value.empty() ? "<empty>" : "<redacted>";', 'return value;'))!=0
     controls+=1
     print('CAUGHT native shared mask bypass')
     for index,call in enumerate(native):
         if call!='LOGE("JNI callback failed");':continue
         mutant=native.copy();mutant[index]='env->ExceptionDescribe();'
-        assert native_run(mutant)!=0,'raw JNI exception log survived'
+        assert native_run(mutant, diagnostics)!=0,'raw JNI exception log survived'
         controls+=1
         print('CAUGHT native callback exception log '+str(index))
     print('PASS log privacy: %d production expressions, %d runtime controls' % (len(java)+len(native),controls))
