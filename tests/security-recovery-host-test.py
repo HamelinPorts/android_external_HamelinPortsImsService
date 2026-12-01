@@ -25,7 +25,7 @@ public class SecurityRecoveryTest {
  List<java.net.InetAddress> mPcscfs=List.of();int mPcscfAttempt,stops,reports,terminal,arms;boolean active;
  boolean isCallActive(){return active;}boolean isIwlanIface(String s){return true;}
  void markIwlanPathDead(RegistrationState.PathEvent e,int c){}void onTransportFailure(String s){}
- void logIwlanPath(RegistrationState.PathEvent e){}void logNewSaOutcome(String s){}void releaseWakeLock(String s){}
+ void logIwlanPath(RegistrationState.PathEvent e){}void abandonRefresh(int statusCode){}void releaseWakeLock(String s){}
  void publishSnapshot(long now){}
  void stopStackAndReleaseSa(){stops++;SystemClock.now+=100;}
  void reportDeregistered(int a,int b,boolean c){reports++;}void armNextCheck(){arms++;}void publishState(){}

@@ -185,6 +185,47 @@ public final class IpsecHelper {
         return reservation;
     }
 
+    /**
+     * Builds the two inbound SAs of a refresh (TS 33.203 §7.4) on the
+     * reserved SPIs of {@code reservation}, keyed by the registration's IK and
+     * algorithm. The outbound SAs are keyed by the P-CSCF's SPIs, which a
+     * refresh does not change, so none is built here.
+     *
+     * On a throw every transform opened here is closed again; the reservation
+     * stays with its owner.
+     */
+    public static void installInbound(Context ctx, InetAddress pcscfAddr, byte[] ik,
+            IntegrityAlgorithm integrity, IpsecResult reservation) throws Exception {
+        if (integrity == null) {
+            throw new IllegalArgumentException("no integrity algorithm");
+        }
+        if (reservation.inSpi == null || reservation.inSpiS == null) {
+            throw new IllegalArgumentException("no inbound SPI reservation");
+        }
+        if (reservation.inTransform != null || reservation.outSpi != null) {
+            throw new IllegalStateException("SAs already built on this reservation");
+        }
+
+        /* IpSecAlgorithm keeps its own copy of the key. */
+        IpSecAlgorithm auth = integrity.withEspKey(ik, key -> new IpSecAlgorithm(
+                ipSecName(integrity), key, IntegrityAlgorithm.TRUNCATION_BITS));
+
+        try (SaTransaction tx = new SaTransaction()) {
+            IpSecTransform inTransform = tx.add(new IpSecTransform.Builder(ctx)
+                    .setAuthentication(auth)
+                    .buildTransportModeTransform(pcscfAddr, reservation.inSpi));
+            IpSecTransform inTransformS = tx.add(new IpSecTransform.Builder(ctx)
+                    .setAuthentication(auth)
+                    .buildTransportModeTransform(pcscfAddr, reservation.inSpiS));
+            reservation.inTransform = inTransform;
+            reservation.inTransformS = inTransformS;
+            tx.commit();
+        }
+        Log.i(TAG, "IPsec: 2 refresh inbound SAs built: spiC=" + unsigned(reservation.inSpi.getSpi())
+                + " spiS=" + unsigned(reservation.inSpiS.getSpi())
+                + " reservation age=" + reservation.reservationAgeMs() + " ms");
+    }
+
     private static String unsigned(int spi) {
         return Integer.toUnsignedString(spi);
     }

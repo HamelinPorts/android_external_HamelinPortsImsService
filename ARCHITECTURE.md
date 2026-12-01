@@ -381,6 +381,20 @@ all rules; the only common per-device add typically needed is
 a vendor binder service — see `device/samsung/a51/sepolicy/private/
 system_app.te`.
 
+## Registration security
+
+A refresh advertises two reserved inbound SPIs and a new port-c, keeping
+port-s. On 200 OK, the provider installs the inbound pair with the AKA
+integrity key and algorithm. The stack keeps its existing transport, ports,
+outbound SAs and policies. The AKA SA set lasts until a fresh registration.
+Each replaced refresh pair drains for 32 seconds and is retired when no
+call is on the stack.
+
+When the stack stops, the pending refresh reservation is released at once.
+The provider's installed SAs and policies drain for three seconds so TCP
+can close under ESP. A replacement provider on the same local address
+keeps the routing rule.
+
 ## Diagnostics
 
 `dumpsys activity service org.hamelinports.ims/.HamelinPortsImsService` is the
@@ -393,15 +407,16 @@ binding (`processBoundNetwork=none` expected) and, per slot:
 - last-registered / last-deregistered timestamps + counts
 - refresh counters (sent / not sent) and fresh attempts
 - next check alarm
-- the `refresh_new_sa` experiment switch and the network's last answer to
-  a refresh that offered a new Security-Client
+- `refreshSa: lastOutcome=<enum> switched=<n> abandoned=<n> retired=<n>`
 - `iwlanFallback`: enabled and hold time, counted transport failures,
   reports / taken / not taken, the last report and a pending one
 
 The JNI logs, one line each and with identities masked
 (`jni/sip_log_redact.h`, host test `HamelinPortsImsLogRedactTest`): the
 Contacts of every REGISTER 200 OK (count, `+g.3gpp.smsip`, address family and
-port), and the PAI host plus Warning / Reason / P-Debug-Info of the answer to
+port) and whether Security-Server is present. REGISTER failures log masked
+Warning, Reason and P-Debug-Info diagnostics. MESSAGE diagnostics cover
+the PAI host plus Warning / Reason / P-Debug-Info of the answer to
 an MO MESSAGE and of every inbound MESSAGE (`sm-submit-report` marked). The
 app logs the decoded RP-ERROR with its raw octets (no address element).
 

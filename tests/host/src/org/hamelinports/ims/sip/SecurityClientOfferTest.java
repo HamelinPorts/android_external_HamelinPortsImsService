@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -115,6 +116,57 @@ public class SecurityClientOfferTest {
         for (int i = 0; i < 100; i++) {
             offer = offer.forReRegistration(r);
             assertEquals(first.portS, offer.portS);
+        }
+    }
+
+    @Test
+    public void reRegistrationUsesReservedSpisAndSkipsBothPorts() {
+        SecurityClientOffer current = new SecurityClientOffer(20000, 20001, 7301, 7300);
+        SecurityClientOffer next = current.forReRegistration(
+                new ScriptedRandom(100, 0, 899), Integer.MIN_VALUE, -1, 7101);
+        assertEquals(Integer.MIN_VALUE, next.spiC);
+        assertEquals(-1, next.spiS);
+        assertNotEquals(current.portC, next.portC);
+        assertNotEquals(7101, next.portC);
+        assertEquals(8899, next.portC);
+        assertEquals(current.portS, next.portS);
+        assertTrue(next.headerValue().contains(
+                ";spi-c=2147483648;spi-s=4294967295;port-c=8899;port-s=7300;"));
+    }
+
+    @Test
+    public void reRegistrationRejectsInvalidOrCollidingSpis() {
+        SecurityClientOffer current = new SecurityClientOffer(20000, 20001, 7301, 7300);
+        for (int[] pair : new int[][] {
+                {255, 256}, {256, 0}, {30000, 30000},
+                {20000, 30000}, {20001, 30000}, {30000, 20000}, {30000, 20001}}) {
+            try {
+                current.forReRegistration(new Random(1), pair[0], pair[1], 0);
+                fail("expected invalid SPI");
+            } catch (IllegalArgumentException e) {
+                assertEquals("SECURITY_SPI_INVALID", e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    public void reRegistrationBoundsPortSelection() {
+        SecurityClientOffer current = new SecurityClientOffer(20000, 20001, 7301, 7300);
+        int[] draws = {0};
+        Random colliding = new Random() {
+            @Override
+            public int nextInt(int bound) {
+                assertEquals(SecurityClientOffer.PORT_PAIRS, bound);
+                assertTrue(++draws[0] <= 64);
+                return draws[0] % 2 == 0 ? 100 : 0;
+            }
+        };
+        try {
+            current.forReRegistration(colliding, 30000, 30001, 7101);
+            fail("expected port selection exhaustion");
+        } catch (IllegalStateException e) {
+            assertEquals("SECURITY_PORT_SELECTION_EXHAUSTED", e.getMessage());
+            assertEquals(64, draws[0]);
         }
     }
 

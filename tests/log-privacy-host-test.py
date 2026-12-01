@@ -68,7 +68,7 @@ def native_run(calls, helper=None):
 #include <stdexcept>
 #include <vector>
 const std::string secret="private-canary";
-template<typename... T> void emit(const char* f,T...args){char out[2048];std::snprintf(out,sizeof(out),f,args...);assert(std::string(out).find(secret)==std::string::npos);}
+template<typename... T> void emit(const char* f,T...args){char out[2048];std::snprintf(out,sizeof(out),f,args...);std::string logged(out);for (const auto& value : {secret, std::string("001010123456789"), std::string("2001:db8::1")}) assert(logged.find(value)==std::string::npos);}
 #define LOGI(...) emit(__VA_ARGS__)
 #define LOGW(...) emit(__VA_ARGS__)
 #define LOGE(...) emit(__VA_ARGS__)
@@ -78,7 +78,10 @@ namespace resip {const int h_StatusLine=1;}
 struct Message {Message& header(int){return *this;}std::string reason(){return secret;}};
 struct Bridge {};
 std::string paiHost(Message&){return secret;}
-std::string diagHeaders(Message&){return secret;}
+std::string diagHeaders(Message&){
+ return " P-Debug-Info=impu=sip:" + secret
+        + "@ims.example;imsi=001010123456789;ue=[2001:db8::1]";
+}
 std::string maskedContacts(Message&){return secret;}
 std::string bridgeLastMtPai(Bridge*){return secret;}
 std::string bridgeLastMtCallId(Bridge*){return secret;}
@@ -108,6 +111,9 @@ assert(hamelinports::maskedLogValue("")=="<empty>");
 def main():
     java = [call for name, markers in JAVA.items() for call in expressions((SRC / name).read_text(), r'Log\.[iwe]', markers)]
     native_source=(APP / 'jni/hamelinports_ims_jni.cpp').read_text()
+    reg_handler = native_source[native_source.index('class HamelinPortsRegHandler'):]
+    failure = reg_handler[reg_handler.index('void onFailure('):reg_handler.index('void onRemoved(')]
+    assert 'LOGW("REGISTER failure diagnostics:%s", hamelinports::maskedLogValue(diagHeaders(response)).c_str());' in failure
     native = expressions(native_source, r'LOG[IEW]', NATIVE)
     native += [call for call in re.findall(r'LOG[IEW]\([\s\S]*?\);',native_source)
                if 'hamelinports::maskedLogValue' in call and call not in native]

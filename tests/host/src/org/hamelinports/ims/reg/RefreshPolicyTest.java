@@ -304,10 +304,47 @@ public class RefreshPolicyTest {
     }
 
     @Test
+    public void liveness200ProvesPathAndRenewsLease() {
+        RegistrationState s = registeredAt(T0, 3600, 0);
+        s.onRegistered(T0, 3600, 0, true);
+        long probe = s.nextRefreshWindow().startMs;
+        int gen = s.generation();
+        long lease = s.usableUntilMs();
+        s.onKeepaliveSuspect(gen, probe);
+        s.beginRefresh(probe);
+        assertTrue(s.isLivenessRefresh());
+        s.onRegistered(probe + S, 3600, 0, true);
+        assertEquals(RegistrationState.PathHealth.HEALTHY, s.pathHealth());
+        assertEquals(probe + S, s.lastPathProofMs());
+        assertFalse(s.isLivenessRefresh());
+        assertEquals(Op.NONE, s.inFlight());
+        assertEquals(lease + probe + S - T0, s.usableUntilMs());
+        assertEquals(probe + S + (probe - T0), s.nextRefreshWindow().startMs);
+    }
+
+    @Test
+    public void liveness503ProvesPathWithoutRenewingLease() {
+        RegistrationState s = registeredAt(T0, 3600, 0);
+        s.onRegistered(T0, 3600, 0, true);
+        long probe = s.nextRefreshWindow().startMs;
+        long lease = s.usableUntilMs();
+        s.beginRefresh(probe);
+        assertTrue(s.isLivenessRefresh());
+        assertTrue(s.onLivenessResponse(s.generation(), probe + S, 566));
+        assertEquals(lease, s.usableUntilMs());
+        assertEquals(Op.NONE, s.inFlight());
+        assertEquals(probe + S + 566 * S, s.nextRefreshWindow().startMs);
+    }
+
+    @Test
     public void moSeesRenewalPending() {
         RegistrationState s = registeredAt(T0, 3600, 0);
         assertEquals(T0 + 3570 * S, s.usableUntilMs());
         assertFalse(s.isRenewalPending(T0 + 3000 * S));
+        s.beginRefresh(T0 + 2400 * S);
+        assertEquals(Op.REFRESH, s.inFlight());
+        assertFalse("refresh in flight", s.isRenewalPending(T0 + 2401 * S));
+        assertTrue(s.snapshot(T0 + 2401 * S).isUsable(T0 + 2401 * S));
         assertTrue("lapsed", s.isRenewalPending(T0 + 3570 * S));
         s.beginFresh(T0 + 3570 * S);
         assertEquals(0, s.usableUntilMs());

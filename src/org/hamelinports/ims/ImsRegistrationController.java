@@ -49,8 +49,9 @@ import java.net.InetSocketAddress;
 import java.net.NoRouteToHostException;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -78,9 +79,7 @@ public class ImsRegistrationController {
     private static final long STACK_DRAIN_MS = 2000;
     private static final int DEFAULT_REQUESTED_EXPIRES_SEC = 3600;
     private static final int MIN_REQUESTED_EXPIRES_SEC = 60;
-    /** Experiment switch: a refresh offers a new Security-Client (see refreshSecurityClient). */
-    private static final String REFRESH_NEW_SA_PROPERTY =
-            "persist.lineage.ims.debug.refresh_new_sa";
+    private static final long SA_RELEASE_DRAIN_MS = 3000;
 
     private final Context mContext;
     private final int mSlotId;
@@ -95,6 +94,8 @@ public class ImsRegistrationController {
     private final Handler mHandler;
     /** Token for delayed registration work that a teardown must cancel. */
     private final Object mDelayedRegWork = new Object();
+    private final Object mRefreshSaRetireWork = new Object();
+    private final Object mSaReleaseWork = new Object();
     /** Proxies IMS registration state to the modem so the EPC routes MT voice as IMS rather than CSFB. */
     private final IImsModemBridge mModemBridge;
 
@@ -104,6 +105,7 @@ public class ImsRegistrationController {
     private android.telephony.TelephonyCallback mTelCallback;
     private boolean mWakeSignalsRegistered;
     private HamelinPortsAkaProviderImpl mAkaProvider;
+    private final List<HamelinPortsAkaProviderImpl> mDrainingSaProviders = new ArrayList<>();
     /** What the framework was last told; it stays REGISTERED during a quick renewal. */
     private boolean mFrameworkRegistered;
     /** Loss publication held while an IWLAN dialog still needs the stack. */
@@ -143,8 +145,6 @@ public class ImsRegistrationController {
     /** Security-Client offer of the last attempt, i.e. of the SAs in use once registered. */
     private SecurityClientOffer mSecurityOffer;
     private final RefreshPolicy.SecurityRetryBudget mSecurityRetries = new RefreshPolicy.SecurityRetryBudget();
-    /** The outstanding refresh offered a new Security-Client; its answer is logged. */
-    private boolean mRefreshOffersNewSa;
     /** A deliberate stop: de-REGISTER, bounded wait, then the stack goes down. */
     private final Deregistration mDereg = new Deregistration(new DeregistrationSteps());
     /** Token for the end of the de-REGISTER wait. */
@@ -216,6 +216,10 @@ public class ImsRegistrationController {
                 }
             };
 
+    private enum RefreshSaOutcome {
+        NONE, RESERVATION_FAILED, SWITCHED, INSTALL_FAILED, ABANDONED, RETIRED
+    }
+
     /** Wall-clock history for dumpsys; it survives logcat rollover on overnight runs. */
     private static final class RegistrationDiag {
         volatile long mRegisteredAtMs;
@@ -230,7 +234,10 @@ public class ImsRegistrationController {
         volatile int mRefreshesNotSent;
         volatile int mFreshAttempts;
         volatile long mNextCheckElapsedMs = -1;
-        volatile String mLastNewSaOutcome = "none";
+        volatile RefreshSaOutcome mLastRefreshSaOutcome = RefreshSaOutcome.NONE;
+        volatile int mRefreshSaSwitched;
+        volatile int mRefreshSaAbandoned;
+        volatile int mRefreshSaRetired;
 
         void onRegistered(int expires) {
             mRegisteredAtMs = System.currentTimeMillis();
@@ -355,6 +362,7 @@ public class ImsRegistrationController {
 
     private void handleCallEnded() {
         if (isCallActive()) return;
+        retireRefreshSas();
         if (isIwlanIface(mLastBoundIface)) {
             if (mDeferredIwlanLossGen == mState.generation()) {
                 notifyDeregistered(mDeferredIwlanLossReason, mDeferredIwlanLossSipCode,
@@ -1040,7 +1048,7 @@ public class ImsRegistrationController {
         RegistrationState.Op op = mState.inFlight();
         Log.w(TAG, "REGISTER outcome overdue trigger=" + trigger + " op=" + op
                 + " ageS=" + (now - mState.inFlightSentMs()) / 1000);
-        logNewSaOutcome("no answer");
+        abandonRefresh(-1);
         releaseWakeLock("outcome overdue");
         markIwlanPathDead(RegistrationState.PathEvent.OUTCOME_TIMEOUT, 0);
         if (isIwlanIface(mLastBoundIface)) onTransportFailure("REGISTER outcome overdue");
@@ -1077,51 +1085,74 @@ public class ImsRegistrationController {
         mState.beginRefresh(now);
         logIwlanPath(RegistrationState.PathEvent.REFRESH_STARTED);
         acquireWakeLock(RefreshPolicy.REFRESH_WAKELOCK_MS, "refresh");
-        boolean sent = mStack.refreshRegister(refreshSecurityClient(), mState.isLivenessRefresh());
+        SecurityClientOffer offer = null;
+        try {
+            if (mAkaProvider != null) {
+                offer = mAkaProvider.beginRefresh(new java.security.SecureRandom());
+            }
+        } catch (Exception e) {
+            // Reservation failures use the refresh retry budget.
+        }
+        boolean sent = false;
+        if (offer == null) {
+            mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.RESERVATION_FAILED;
+            Log.w(TAG, "SECURITY_SWITCH outcome=RESERVATION_FAILED");
+        } else {
+            Log.i(TAG, "SECURITY_OFFER outcome=REFRESH_NEW new_spis new_port_c same_port_s");
+            sent = mStack.refreshRegister(offer.headerValue(), mState.isLivenessRefresh());
+        }
         mDiag.onRefresh(sent);
         if (sent) return;
-        /* No live registration handle: the binding cannot be renewed in place. */
-        Log.w(TAG, "refresh not sent — no live registration handle");
-        logNewSaOutcome("not sent");
+        Log.w(TAG, "refresh not sent");
+        abandonRefresh(-1);
         releaseWakeLock("refresh not sent");
-        markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);
-        if (isIwlanIface(mLastBoundIface)) onTransportFailure("REGISTER handle unavailable");
+        /* A local SPI reservation failure says nothing about the IWLAN path. */
+        if (offer != null) {
+            markIwlanPathDead(RegistrationState.PathEvent.LOCAL_TRANSPORT_FAILURE, 0);
+            if (isIwlanIface(mLastBoundIface)) onTransportFailure("REGISTER refresh not sent");
+        }
         if (!mState.scheduleRetry(now, 0, "refresh retry")) {
             failTerminally(0, "refresh not sent");
         }
     }
 
-    /**
-     * The Security-Client of a refresh, or null to repeat the registration's
-     * offer. Experiment {@value #REFRESH_NEW_SA_PROPERTY}: offer new SPIs and
-     * a new port-c with the same port-s (TS 33.203 §7.4) to read the
-     * network's answer. No new SA is installed; a 401 is refused by the
-     * one-AKA guard and a fresh registration follows.
-     */
-    private String refreshSecurityClient() {
-        SecurityClientOffer current = mSecurityOffer;
-        if (current == null
-                || !android.os.SystemProperties.getBoolean(REFRESH_NEW_SA_PROPERTY, false)) {
-            return null;
+    /** A negative status indicates there was no final response. */
+    private void abandonRefresh(int statusCode) {
+        if (mAkaProvider == null || !mAkaProvider.abandonRefresh()) return;
+        recordRefreshAbandoned(statusCode);
+    }
+
+    private void recordRefreshAbandoned(int statusCode) {
+        mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.ABANDONED;
+        mDiag.mRefreshSaAbandoned++;
+        Log.i(TAG, "SECURITY_SWITCH outcome=ABANDONED"
+                + (statusCode < 0 ? "" : " status=" + statusCode));
+    }
+
+    private void scheduleRefreshSaRetire() {
+        mHandler.removeCallbacksAndMessages(mRefreshSaRetireWork);
+        if (mAkaProvider == null) return;
+        long at = mAkaProvider.nextRefreshRetireAtMs();
+        if (at >= 0) {
+            mHandler.postDelayed(this::retireRefreshSas, mRefreshSaRetireWork,
+                    Math.max(0, at - SystemClock.elapsedRealtime()));
         }
-        SecurityClientOffer next = current.forReRegistration(new Random());
-        mRefreshOffersNewSa = true;
-        Log.i(TAG, "SECURITY_OFFER outcome=REFRESH_EXPERIMENT");
-        return next.headerValue();
     }
 
-    /** Records the answer to a refresh that offered a new Security-Client. */
-    private void logNewSaOutcome(String outcome) {
-        if (!mRefreshOffersNewSa) return;
-        mRefreshOffersNewSa = false;
-        Log.i(TAG, "refresh_new_sa outcome: " + outcome);
-        mDiag.mLastNewSaOutcome = outcome + " at " + System.currentTimeMillis() + "ms";
+    private void retireRefreshSas() {
+        if (mAkaProvider == null) return;
+        boolean callActive = isCallActive();
+        int count = mAkaProvider.retireRefreshSas(SystemClock.elapsedRealtime(), callActive);
+        if (count > 0) {
+            mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.RETIRED;
+            mDiag.mRefreshSaRetired += count;
+            Log.i(TAG, "SECURITY_SWITCH outcome=RETIRED count=" + count);
+        }
+        if (!callActive) scheduleRefreshSaRetire();
     }
 
     /**
-     * Registers from scratch: stop the stack first (its sockets close inside
-     * the old SA), then close the AKA provider (SAs and xfrm policies), then
-     * a new security offer and REGISTER. The framework keeps its state until
+     * Starts a new security cycle. The framework keeps its registration state until
      * the outcome, so a quick renewal does not flip MT routing to CSFB.
      */
     private void startFreshRegistration(String reason) {
@@ -1131,7 +1162,6 @@ public class ImsRegistrationController {
             idleNoSubscription();
             return;
         }
-        logNewSaOutcome("no answer before a fresh registration");
         mWaitingForSim = next == SlotActivation.NextStep.RETRY;
         long now = SystemClock.elapsedRealtime();
         int gen = mState.beginFresh(now);
@@ -1154,14 +1184,24 @@ public class ImsRegistrationController {
         }
     }
 
-    /** Stops the native stack, then releases the SAs and xfrm policies of the last AKA. */
+    /** Keeps the old SAs and policies alive while TCP closes under ESP. */
     private void stopStackAndReleaseSa() {
+        mHandler.removeCallbacksAndMessages(mRefreshSaRetireWork);
         releaseKeepaliveWakeLock();
         mStack.stop();
-        if (mAkaProvider != null) {
-            try { mAkaProvider.close(); } catch (Exception e) {}
-            mAkaProvider = null;
-        }
+        HamelinPortsAkaProviderImpl provider = mAkaProvider;
+        mAkaProvider = null;
+        if (provider == null) return;
+        if (provider.abandonRefresh()) recordRefreshAbandoned(-1);
+        mDrainingSaProviders.add(provider);
+        mHandler.postDelayed(() -> releaseDrainingSa(provider), mSaReleaseWork, SA_RELEASE_DRAIN_MS);
+    }
+
+    private void releaseDrainingSa(HamelinPortsAkaProviderImpl provider) {
+        if (!mDrainingSaProviders.remove(provider)) return;
+        boolean removeRoutingRule = mAkaProvider == null
+                || !Objects.equals(provider.localIp(), mAkaProvider.localIp());
+        provider.close(removeRoutingRule);
     }
 
     /**
@@ -1183,7 +1223,6 @@ public class ImsRegistrationController {
      * @param deliberate IMS stops on purpose: the modem is told too
      */
     private int withdrawBinding(boolean deliberate) {
-        logNewSaOutcome("no answer before the tear-down");
         int gen = mState.invalidate();
         /* Before the stack goes down: no MO request may still see a binding. */
         publishSnapshot(SystemClock.elapsedRealtime());
@@ -1239,12 +1278,14 @@ public class ImsRegistrationController {
      * (TS 33.203 §7.4), as for a re-registration. Telefonica DE answers a
      * REGISTER that repeats the registration's offer with 503 but one with a
      * new offer with 200. The request still travels over the current SAs;
-     * none is installed for the new offer.
+     * none is installed for the new offer. After a refresh the SAs in use are
+     * the refresh pair's, so the new offer is made relative to that pair.
      */
     private String deregisterSecurityClient() {
-        SecurityClientOffer current = mSecurityOffer;
+        SecurityClientOffer current = mAkaProvider != null
+                ? mAkaProvider.currentOffer() : mSecurityOffer;
         if (current == null) return null;
-        SecurityClientOffer next = current.forReRegistration(new Random());
+        SecurityClientOffer next = current.forReRegistration(new java.security.SecureRandom());
         Log.i(TAG, "de-REGISTER offers a new Security-Client (port-c " + current.portC
                 + " -> " + next.portC + ", port-s " + next.portS + " kept)");
         return next.headerValue();
@@ -1401,7 +1442,8 @@ public class ImsRegistrationController {
             Log.i(TAG, "dropping 200 OK of stale gen=" + gen);
             return;
         }
-        logNewSaOutcome("200 OK, no re-authentication");
+        boolean wasRefresh = mState.inFlight() == RegistrationState.Op.REFRESH;
+        boolean wasLiveness = wasRefresh && mState.isLivenessRefresh();
         mFallback.onPathProven();
         mSecurityRetries.success();
         long now = SystemClock.elapsedRealtime();
@@ -1411,15 +1453,33 @@ public class ImsRegistrationController {
             Log.w(TAG, "granted Expires " + expires + " s is below "
                     + Math.min(OutgoingGate.MIN_GRANTED_EXPIRES_SEC, mRequestedExpiresSec)
                     + " s — treating the registration as failed");
+            abandonRefresh(200);
             releaseWakeLock("Expires too short");
             failTerminally(0, "Expires too short");
             armNextCheck();
             publishState();
             return;
         }
+        boolean switchFailed = false;
+        if (wasRefresh) {
+            if (mAkaProvider != null && mAkaProvider.switchToRefresh(now)) {
+                mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.SWITCHED;
+                mDiag.mRefreshSaSwitched++;
+                Log.i(TAG, "SECURITY_SWITCH outcome=SWITCHED");
+                scheduleRefreshSaRetire();
+            } else {
+                switchFailed = true;
+                mDiag.mLastRefreshSaOutcome = RefreshSaOutcome.INSTALL_FAILED;
+                Log.w(TAG, "SECURITY_SWITCH outcome=INSTALL_FAILED");
+            }
+        } else {
+            abandonRefresh(200);
+        }
         mAssociatedUri = (associatedUri != null && !associatedUri.isEmpty())
                 ? associatedUri : null;
         mState.onRegistered(now, expires, refreshOverrideSec(), isIwlanIface(mLastBoundIface));
+        if (wasLiveness) Log.i(TAG, "liveness REGISTER 200: path proven, lease renewed");
+        if (switchFailed) mState.scheduleRetry(now, 0, "refresh SA switch failed");
         releaseKeepaliveWakeLock();
         mKeepalive.registered(gen, isIwlanIface(mLastBoundIface), now);
         mDeferredIwlanLossGen = -1;
@@ -1451,6 +1511,8 @@ public class ImsRegistrationController {
             Log.i(TAG, "dropping REGISTER failure " + statusCode + " of stale gen=" + gen);
             return;
         }
+        abandonRefresh(statusCode);
+        boolean wasRefresh = mState.inFlight() == RegistrationState.Op.REFRESH;
         long now = SystemClock.elapsedRealtime();
         if (IwlanFallbackTracker.isLocalTransportFailure(statusCode, fromWire)
                 && mState.isDuplicateLocalFailure(gen, isIwlanIface(mLastBoundIface))) {
@@ -1466,18 +1528,14 @@ public class ImsRegistrationController {
             mFallback.onPathProven();
             if (mState.onPathResponse(gen, now)) logIwlanPath(RegistrationState.PathEvent.NETWORK_RESPONSE);
         }
-        if (fromWire && mState.onLivenessResponse(gen, now, retryAfterSec)) {
+        if (fromWire && statusCode != 401 && mState.onLivenessResponse(gen, now, retryAfterSec)) {
             releaseWakeLock("liveness response");
             armNextCheck();
             publishState();
             return;
         }
         mDiag.onDeregistered(statusCode, reason);
-        logNewSaOutcome(statusCode == 401
-                ? "401, the network re-authenticates (the one-AKA guard refuses; a fresh"
-                        + " registration follows)"
-                : statusCode + " " + reason);
-        if(statusCode==401 && "SECURITY_SERVER_INVALID".equals(reason) && !isCallActive()) {
+        if(!wasRefresh && statusCode==401 && "SECURITY_SERVER_INVALID".equals(reason) && !isCallActive()) {
             long delay=mSecurityRetries.next(now,retryAfterSec);
             if(delay>=0) {
                 mHandler.removeCallbacksAndMessages(mDelayedRegWork);
@@ -1492,7 +1550,6 @@ public class ImsRegistrationController {
             }
             Log.w(TAG,"SECURITY_RETRY outcome=EXHAUSTED attempt_count="+mSecurityRetries.attempts());
         }
-        boolean wasRefresh = mState.inFlight() == RegistrationState.Op.REFRESH;
         releaseWakeLock("final response " + statusCode);
 
         /* A failed renewal of a live binding is followed by a new initial
@@ -1775,9 +1832,10 @@ public class ImsRegistrationController {
                 + " freshAttempts=" + mDiag.mFreshAttempts);
         long next = mDiag.mNextCheckElapsedMs;
         pw.println("  nextCheck: " + (next < 0 ? "none" : "in " + (next - nowElapsed) / 1000 + " s"));
-        pw.println("  refresh_new_sa: enabled="
-                + android.os.SystemProperties.getBoolean(REFRESH_NEW_SA_PROPERTY, false)
-                + " lastOutcome=" + mDiag.mLastNewSaOutcome);
+        pw.println("  refreshSa: lastOutcome=" + mDiag.mLastRefreshSaOutcome
+                + " switched=" + mDiag.mRefreshSaSwitched
+                + " abandoned=" + mDiag.mRefreshSaAbandoned
+                + " retired=" + mDiag.mRefreshSaRetired);
         IwlanFallbackPolicy fallback = IwlanFallbackPolicy.fromProperty(
                 android.os.SystemProperties.get(IwlanFallbackPolicy.PROPERTY));
         pw.println("  iwlanFallback: enabled=" + fallback.enabled()
