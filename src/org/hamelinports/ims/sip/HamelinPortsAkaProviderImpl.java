@@ -212,6 +212,11 @@ public final class HamelinPortsAkaProviderImpl
         return earliest;
     }
 
+    /** The retained refresh IK itself, not a copy, so a host test can verify that close() wipes it. */
+    synchronized byte[] retainedRefreshIk() {
+        return mRefreshIk;
+    }
+
     @Override
     public void close() {
         close(true);
