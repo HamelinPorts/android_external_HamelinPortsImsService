@@ -2,6 +2,7 @@ package org.hamelinports.ims.net;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.function.Function;
 
 /**
  * The ESP integrity algorithms of sec-agree (TS 33.203 §6.3, Annex H) and the
@@ -40,10 +41,22 @@ public enum IntegrityAlgorithm {
     }
 
     /**
-     * The ESP integrity key for this algorithm: IK zero-padded at the end to
-     * {@link #keyBits}. Throws IllegalArgumentException if IK is not 128 bits.
+     * Runs {@code use} on the ESP integrity key for this algorithm: IK
+     * zero-padded at the end to {@link #keyBits}. The key buffer is zeroed when
+     * {@code use} returns or throws, so {@code use} must copy what it keeps
+     * (IpSecAlgorithm does). Throws IllegalArgumentException if IK is not 128
+     * bits.
      */
-    public byte[] espKey(byte[] ik) {
+    public <T> T withEspKey(byte[] ik, Function<byte[], T> use) {
+        byte[] key = espKey(ik);
+        try {
+            return use.apply(key);
+        } finally {
+            Arrays.fill(key, (byte) 0);
+        }
+    }
+
+    private byte[] espKey(byte[] ik) {
         if (ik == null || ik.length * 8 != IK_BITS) {
             throw new IllegalArgumentException("IK must be " + IK_BITS + " bits");
         }

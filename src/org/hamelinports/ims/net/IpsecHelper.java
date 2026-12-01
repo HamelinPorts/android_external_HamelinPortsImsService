@@ -36,8 +36,8 @@ public final class IpsecHelper {
 
     /**
      * Set up two unidirectional transport-mode ESP SAs:
-     *   outbound (UE→P-CSCF): SPI = server's spi-s, key = IK
-     *   inbound  (P-CSCF→UE): SPI = UE's spi-s, key = IK
+     *   outbound (UE→P-CSCF): SPI = server's spi-s
+     *   inbound  (P-CSCF→UE): SPI = UE's spi-s
      *
      * All SAs use the negotiated integrity algorithm with the ESP key
      * expanded from IK (TS 33.203 Annex I), null encryption.
@@ -65,8 +65,9 @@ public final class IpsecHelper {
                 + " serverSpiS=" + serverSpiS + " serverSpiC=" + serverSpiC
                 + " ueSpiC=" + ueSpiC + " ueSpiS=" + ueSpiS);
 
-        IpSecAlgorithm auth = new IpSecAlgorithm(ipSecName(integrity), integrity.espKey(ik),
-                IntegrityAlgorithm.TRUNCATION_BITS);
+        /* IpSecAlgorithm keeps its own copy of the key. */
+        IpSecAlgorithm auth = integrity.withEspKey(ik, key -> new IpSecAlgorithm(
+                ipSecName(integrity), key, IntegrityAlgorithm.TRUNCATION_BITS));
 
         // Outbound: UE sends to P-CSCF. P-CSCF allocated spi-s for receiving.
         result.outSpi = ism.allocateSecurityParameterIndex(pcscfAddr, serverSpiS);
