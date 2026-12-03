@@ -27,6 +27,9 @@ public class DeregistrationTest {
         int timeoutGeneration;
         int deregisterGeneration;
 
+        @Override public void refuseIncomingCalls(boolean refuse) {
+            log.add(refuse ? "refuseMt" : "acceptMt");
+        }
         @Override public int withdrawBinding() { log.add("withdraw"); return GEN; }
         @Override public void holdWakeLock(long boundMs) {
             wakeLockBoundMs = boundMs;
@@ -65,9 +68,9 @@ public class DeregistrationTest {
     }
 
     private static final List<String> WAIT = Arrays.asList(
-            "withdraw", "wakelock", "armTimeout", "deregister");
+            "refuseMt", "withdraw", "wakelock", "armTimeout", "deregister");
     private static final List<String> COMPLETE = Arrays.asList(
-            "cancelTimeout", "stopStack", "releaseNetwork", "releaseWakeLock");
+            "cancelTimeout", "stopStack", "acceptMt", "releaseNetwork", "releaseWakeLock");
 
     private static List<String> concat(List<String> a, List<String> b) {
         List<String> out = new ArrayList<>(a);
@@ -165,8 +168,8 @@ public class DeregistrationTest {
     @Test
     public void withoutLiveBindingStopsAtOnce() {
         mDereg.stop(false);
-        assertEquals(Arrays.asList("withdraw", "stopStack", "releaseNetwork",
-                "releaseWakeLock"), mSteps.log);
+        assertEquals(Arrays.asList("refuseMt", "withdraw", "stopStack", "acceptMt",
+                "releaseNetwork", "releaseWakeLock"), mSteps.log);
         assertFalse(mDereg.isWaiting());
     }
 
@@ -192,6 +195,18 @@ public class DeregistrationTest {
         assertEquals("reevaluate:SUBSCRIPTIONS_CHANGED", mSteps.log.get(mSteps.log.size() - 1));
         mDereg.stop(false);
         assertEquals(1, mSteps.log.stream().filter(s -> s.startsWith("reevaluate:")).count());
+    }
+
+    /** MT calls are refused from before the withdraw until the stack is down, over every path. */
+    @Test
+    public void incomingCallsRefusedForTheWholeStop() {
+        mDereg.stop(true);
+        assertEquals("refuseMt", mSteps.log.get(0));
+        assertEquals(0, mSteps.count("acceptMt"));
+        mDereg.finish(GEN, Outcome.TIMED_OUT);
+        assertTrue(mSteps.log.indexOf("acceptMt") > mSteps.log.indexOf("stopStack"));
+        assertEquals(1, mSteps.count("acceptMt"));
+        assertEquals(480, Deregistration.INCOMING_CALL_REJECT_STATUS);
     }
 
     /** A call holds a STOP before any of it runs (no withdraw, no de-REGISTER). */

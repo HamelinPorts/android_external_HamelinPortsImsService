@@ -140,6 +140,8 @@ public class ImsRegistrationController {
     /** Token for the end of the de-REGISTER wait. */
     private final Object mDeregTimeout = new Object();
     private long mDeregSinceMs;
+    /** A stop runs: MT INVITEs are refused (read on the SIP stack thread). */
+    private volatile boolean mRefusingIncomingCalls;
 
     /* Published by the registration thread for callers on other threads. */
     private volatile Network mImsNetwork;
@@ -286,6 +288,15 @@ public class ImsRegistrationController {
      */
     public boolean isBindingValid() {
         return mSnapshot.isBindingValid(SystemClock.elapsedRealtime());
+    }
+
+    /**
+     * True while a deliberate stop runs: an MT INVITE gets
+     * {@link Deregistration#INCOMING_CALL_REJECT_STATUS}, since its call
+     * would die with the stack.
+     */
+    public boolean isRefusingIncomingCalls() {
+        return mRefusingIncomingCalls;
     }
 
     /** True while a fresh registration runs or is due, so MO requests should wait for it. */
@@ -1176,6 +1187,9 @@ public class ImsRegistrationController {
 
     /** The controller's side of {@link Deregistration}; runs on the registration thread. */
     private final class DeregistrationSteps implements Deregistration.Steps {
+        @Override public void refuseIncomingCalls(boolean refuse) {
+            mRefusingIncomingCalls = refuse;
+        }
         @Override public int withdrawBinding() {
             return ImsRegistrationController.this.withdrawBinding(true);
         }

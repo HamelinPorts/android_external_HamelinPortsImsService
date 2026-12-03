@@ -15,6 +15,7 @@ import android.telephony.ims.stub.ImsCallSessionImplBase;
 import android.telephony.ims.stub.ImsSmsImplBase;
 import android.util.Log;
 
+import org.hamelinports.ims.reg.Deregistration;
 import org.hamelinports.ims.reg.OutgoingGate;
 import org.hamelinports.ims.sip.IncomingCallListener;
 
@@ -125,6 +126,15 @@ public class HamelinPortsMmTelFeature extends MmTelFeature implements IncomingCa
         Log.i(TAG, "MT onIncomingInvite callId=" + callId + " from=" + fromUri
                 + " rtp=" + remoteIp + ":" + remotePort + " pt=" + payloadType
                 + " codec=" + codecName + "/" + clockRate);
+        /* IMS is stopping: the call would die with the stack. A final
+         * error lets the network reach the user over CS instead. The
+         * reject is posted to the DUM thread, after this upcall. */
+        if (mRegController.isRefusingIncomingCalls()) {
+            int status = Deregistration.INCOMING_CALL_REJECT_STATUS;
+            Log.w(TAG, "MT reject: IMS stopping — " + status);
+            mRegController.stack().rejectIncomingCall(callId, status);
+            return;
+        }
         /* Single-call guard. An MT while MO or a prior MT is live is
          * rare (dialer normally doesn't second-ring) but happens on
          * a second caller during active call; reject 486. */

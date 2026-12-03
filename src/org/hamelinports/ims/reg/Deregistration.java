@@ -27,6 +27,16 @@ public final class Deregistration {
     /** Wakelock bound of a stop: the wait plus stopping the stack. */
     public static final long WAKELOCK_MS = TIMEOUT_MS + 2_000;
 
+    /**
+     * Final response to an MT INVITE that arrives while a stop runs: the
+     * call would die with the stack. 480 says this UE cannot take the call
+     * now (RFC 3261 §21.4.18), which the terminating side treats like an
+     * unreachable callee and can reroute to CS. 503 is unfit: a proxy
+     * forwarding it turns it into 500 (RFC 3261 §16.7), which carries no
+     * reachability meaning.
+     */
+    public static final int INCOMING_CALL_REJECT_STATUS = 480;
+
     /** How the wait for the de-REGISTER ended. */
     public enum Outcome {
         /** 2xx: the network dropped the binding. */
@@ -43,6 +53,12 @@ public final class Deregistration {
 
     /** The controller's side of a stop; called on the registration thread only. */
     public interface Steps {
+        /**
+         * While true, MT INVITEs are answered with
+         * {@link #INCOMING_CALL_REJECT_STATUS} instead of being presented.
+         */
+        void refuseIncomingCalls(boolean refuse);
+
         /**
          * Ends the registration for MO requests, the framework and the modem,
          * and starts a new generation; returns it. Callbacks of older
@@ -119,6 +135,9 @@ public final class Deregistration {
      * once.
      */
     public void stop(boolean bindingLive) {
+        /* Before the framework hears of the stop: no new call may ring on a
+         * stack that is going away. */
+        mSteps.refuseIncomingCalls(true);
         int generation = mSteps.withdrawBinding();
         if (!bindingLive) {
             completeStop();
@@ -164,6 +183,8 @@ public final class Deregistration {
 
     private void completeStop() {
         mSteps.stopStackAndReleaseSa();
+        /* The stopped stack delivers no INVITE any more; the next one is new. */
+        mSteps.refuseIncomingCalls(false);
         mSteps.releaseImsNetwork();
         mSteps.releaseWakeLock();
         String latched = mLatchedReason;
