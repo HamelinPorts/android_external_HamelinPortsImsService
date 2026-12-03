@@ -45,4 +45,17 @@ public interface RegistrationListener {
      *  the renewal from it. A value of 0 means the response carried no
      *  expires indication; the caller falls back to its requested value. */
     default void onExpiresReported(int expires) {}
+
+    /**
+     * The binding is gone: a de-REGISTER ({@link HamelinPortsSipStack#removeRegistration})
+     * ended, or the network answered a REGISTER with Expires 0. A failed
+     * de-REGISTER reports {@link #onDeregistered} first.
+     *
+     * @param statusCode final response code, or 0 if a de-REGISTER could not
+     *                   be sent
+     * @param fromWire   the response came from the network
+     */
+    default void onRemoved(int statusCode, boolean fromWire) {
+        onDeregistered(0, "removed", 0, fromWire);
+    }
 }

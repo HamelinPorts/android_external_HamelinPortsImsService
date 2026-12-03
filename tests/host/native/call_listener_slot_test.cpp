@@ -284,6 +284,7 @@ const Expected kExpected[] = {
     {"org/hamelinports/ims/sip/RegistrationListener", "onRegistered", "(Ljava/lang/String;)V", &ListenerMethodIds::registered},
     {"org/hamelinports/ims/sip/RegistrationListener", "onDeregistered", "(ILjava/lang/String;IZ)V", &ListenerMethodIds::deregistered},
     {"org/hamelinports/ims/sip/RegistrationListener", "onExpiresReported", "(I)V", &ListenerMethodIds::expiresReported},
+    {"org/hamelinports/ims/sip/RegistrationListener", "onRemoved", "(IZ)V", &ListenerMethodIds::removed},
     {"org/hamelinports/ims/sip/AkaProvider", "onAuthChallenge",
      "([B[BJJIILjava/lang/String;)Lorg/hamelinports/ims/sip/AkaResult;", &ListenerMethodIds::authChallenge},
 };

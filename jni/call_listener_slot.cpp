@@ -43,6 +43,7 @@ const ListenerMethodSpec kSpecs[] = {
     {kRegistration, "onDeregistered", "(ILjava/lang/String;IZ)V",
      &ListenerMethodIds::deregistered},
     {kRegistration, "onExpiresReported", "(I)V", &ListenerMethodIds::expiresReported},
+    {kRegistration, "onRemoved", "(IZ)V", &ListenerMethodIds::removed},
     {kAka, "onAuthChallenge",
      "([B[BJJIILjava/lang/String;)Lorg/hamelinports/ims/sip/AkaResult;",
      &ListenerMethodIds::authChallenge},

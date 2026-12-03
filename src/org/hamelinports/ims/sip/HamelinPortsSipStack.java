@@ -66,6 +66,7 @@ public final class HamelinPortsSipStack {
             String pcscfHost, int pcscfCleartextPort,
             String securityClient);
     private static native boolean nativeRefreshRegister(int slotId, String securityClient);
+    private static native boolean nativeRemoveRegistration(int slotId, String securityClient);
     private static native void    nativeSetCellIdForPani(int slotId, String value);
     private static native void    nativeSetIwlanNodeIdForPani(int slotId, String value);
     private static native boolean nativeStartCall(int slotId, String targetUri, String sdpOffer);
@@ -371,6 +372,23 @@ public final class HamelinPortsSipStack {
     public boolean refreshRegister(String securityClient) {
         if (!sNativeAvailable) return false;
         try { return nativeRefreshRegister(mSlotId, securityClient); }
+        catch (UnsatisfiedLinkError e) { return false; }
+    }
+
+    /** De-REGISTER of this UE's binding (TS 24.229 §5.1.1.6): the native side
+     *  posts {@code ClientRegistration::removeMyBindings} to the DUM thread,
+     *  so the request goes over the registration's route and SA like a
+     *  refresh. The outcome arrives via the {@link RegistrationListener}:
+     *  {@code onRemoved} always, preceded by {@code onDeregistered} if the
+     *  network refused it.
+     *
+     *  @param securityClient the Security-Client the de-REGISTER offers, or
+     *          null for the registration's offer; no SA is installed for it
+     *  @return true if the de-REGISTER was queued, false without a live
+     *          registration handle. */
+    public boolean removeRegistration(String securityClient) {
+        if (!sNativeAvailable) return false;
+        try { return nativeRemoveRegistration(mSlotId, securityClient); }
         catch (UnsatisfiedLinkError e) { return false; }
     }
 

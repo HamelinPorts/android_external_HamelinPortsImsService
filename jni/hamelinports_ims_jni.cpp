@@ -928,9 +928,9 @@ public:
     Bridge* mBridge = nullptr;
     /** Bridge sets this to receive the public identity on each 200 OK. */
     std::function<void(const std::string&)> onPublicIdentity;
-    /** Bridge sets this so {@code nativeRefreshRegister} has a handle to
-     *  call {@code requestRefresh} on. Valid between first 200 OK and
-     *  onRemoved/onFailure. */
+    /** Bridge sets this so {@code nativeRefreshRegister} and
+     *  {@code nativeRemoveRegistration} have a handle to act on. Valid
+     *  between first 200 OK and onRemoved/onFailure. */
     std::function<void(resip::ClientRegistrationHandle)> onHandle;
     /** Bridge sets this to report the Expires we negotiated with the
      *  P-CSCF; Java schedules the renewal from it. */
@@ -1007,10 +1007,14 @@ public:
         logFailureCause(response);
         upcallDeregistered(code, reason, retryAfterSec, fromWire);
     }
+    /** The binding is gone: a de-REGISTER ended (after its onFailure, if it
+     *  failed), or the network answered a REGISTER with Expires 0. */
     void onRemoved(resip::ClientRegistrationHandle h,
                    const resip::SipMessage& response) override {
-        LOGI("REGISTER onRemoved");
-        upcallDeregistered(0, "removed", 0, response.isFromWire());
+        const int code = response.isResponse()
+                ? response.header(resip::h_StatusLine).statusCode() : 0;
+        LOGI("REGISTER onRemoved: %d fromWire=%d", code, response.isFromWire() ? 1 : 0);
+        upcallRemoved(code, response.isFromWire());
     }
     int onRequestRetry(resip::ClientRegistrationHandle h,
                        int retrySeconds,
@@ -1023,6 +1027,12 @@ public:
     void onRefreshNotSent() {
         LOGW("refreshRegister: registration handle no longer valid");
         upcallDeregistered(0, "refresh not sent", 0, false);
+    }
+    /** A queued de-REGISTER could not be sent (no live registration, or
+     *  DUM refused it): Java stops at once instead of waiting it out. */
+    void onRemoveNotSent(const char* why) {
+        LOGW("removeRegistration: de-REGISTER not sent: %s", why);
+        upcallRemoved(0, false);
     }
 
 private:
@@ -1085,6 +1095,21 @@ private:
         if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
+    void upcallRemoved(int code, bool fromWire) {
+        if (!bridgeRegListener(mBridge).isSet() || !gIds.removed) return;
+        bool attached = false;
+        JNIEnv* env = attachJni(&attached);
+        if (!env) return;
+        {
+            ScopedListener listener(env, bridgeRegListener(mBridge));
+            if (listener) {
+                env->CallVoidMethod(listener.get(), gIds.removed, (jint)code,
+                                    fromWire ? JNI_TRUE : JNI_FALSE);
+            }
+        }
+        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (attached) gJvm->DetachCurrentThread();
+    }
 };
 
 /* Runs ClientRegistration::requestRefresh on the DUM thread. A handle is
@@ -1105,6 +1130,42 @@ public:
 
     EncodeStream& encodeBrief(EncodeStream& strm) const override {
         return strm << "RegistrationRefreshCommand";
+    }
+
+private:
+    resip::ClientRegistrationHandle mHandle;
+    HamelinPortsRegHandler* mRegHandler;
+};
+
+/* Runs ClientRegistration::removeMyBindings on the DUM thread: the
+ * de-REGISTER reuses the registration's request, so it carries its route,
+ * Authorization and Security-Verify and leaves through the SA like a
+ * refresh. stopRegisteringWhenDone ends the registration with the answer
+ * (onRemoved, after onFailure if it failed) and arms no retry. */
+class RegistrationRemoveCommand : public resip::DumCommandAdapter {
+public:
+    RegistrationRemoveCommand(resip::ClientRegistrationHandle handle,
+                              HamelinPortsRegHandler* regHandler)
+        : mHandle(handle), mRegHandler(regHandler) {}
+
+    void executeCommand() override {
+        if (!mHandle.isValid()) {
+            mRegHandler->onRemoveNotSent("registration handle no longer valid");
+            return;
+        }
+        /* Throws if a removal is already running or queued, or there is
+         * no binding of ours to remove. */
+        try {
+            mHandle->removeMyBindings(/*stopRegisteringWhenDone=*/true);
+        } catch (const std::exception& e) {
+            mRegHandler->onRemoveNotSent(e.what());
+        } catch (...) {
+            mRegHandler->onRemoveNotSent("unknown exception");
+        }
+    }
+
+    EncodeStream& encodeBrief(EncodeStream& strm) const override {
+        return strm << "RegistrationRemoveCommand";
     }
 
 private:
@@ -3002,6 +3063,34 @@ public:
         }
     }
 
+    /** Queues a de-REGISTER of this UE's binding (Contact expires=0). A
+     *  non-empty {@code securityClient} replaces the registration's offer on
+     *  it; no SA is installed for it. False without a live registration;
+     *  otherwise the outcome arrives as onDeregistered and/or onRemoved. */
+    bool removeRegistration(const std::string& securityClient) {
+        std::lock_guard<std::mutex> g(mMu);
+        if (!mStarted || !mDum) return false;
+        if (!mRegHandleValid) {
+            LOGW("removeRegistration: no valid registration handle");
+            return false;
+        }
+        try {
+            if (mRegisterSecurityClient) {
+                mRegisterSecurityClient->offer(resip::Data(securityClient));
+            }
+            LOGI("removeRegistration: requesting de-REGISTER via ClientRegistration"
+                 " (%s Security-Client)", securityClient.empty() ? "registration's" : "new");
+            mDum->post(new RegistrationRemoveCommand(mRegHandle, &mRegHandler));
+            return true;
+        } catch (const std::exception& e) {
+            LOGE("removeRegistration threw: %s", e.what());
+            return false;
+        } catch (...) {
+            LOGE("removeRegistration threw unknown");
+            return false;
+        }
+    }
+
     void upcallExpiresReported(int expires) {
         if (!mRegListener.isSet() || !gIds.expiresReported) return;
         bool attached = false;
@@ -3308,6 +3397,16 @@ Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeRefreshRegister(
     BRIDGE_OR(JNI_FALSE);
     const std::string securityClient = jstrUtf(env, jSecurityClient);
     try { return b->refreshRegister(securityClient) ? JNI_TRUE : JNI_FALSE; }
+    catch (...) { return JNI_FALSE; }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeRemoveRegistration(
+        JNIEnv* env, jclass /*clazz*/, jint slotId, jstring jSecurityClient)
+{
+    BRIDGE_OR(JNI_FALSE);
+    const std::string securityClient = jstrUtf(env, jSecurityClient);
+    try { return b->removeRegistration(securityClient) ? JNI_TRUE : JNI_FALSE; }
     catch (...) { return JNI_FALSE; }
 }
 
