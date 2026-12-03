@@ -28,6 +28,7 @@ import org.hamelinports.ims.modem.ImsModemBridgeFactory;
 import org.hamelinports.ims.net.IpsecHelper;
 import org.hamelinports.ims.reg.AttemptReadiness;
 import org.hamelinports.ims.reg.DeferredRequests;
+import org.hamelinports.ims.reg.Deregistration;
 import org.hamelinports.ims.reg.ImsPdnWatchdogPolicy;
 import org.hamelinports.ims.reg.IwlanFallbackTracker;
 import org.hamelinports.ims.reg.OutgoingGate;
@@ -134,6 +135,11 @@ public class ImsRegistrationController {
     private SecurityClientOffer mSecurityOffer;
     /** The outstanding refresh offered a new Security-Client; its answer is logged. */
     private boolean mRefreshOffersNewSa;
+    /** A deliberate stop: de-REGISTER, bounded wait, then the stack goes down. */
+    private final Deregistration mDereg = new Deregistration(new DeregistrationSteps());
+    /** Token for the end of the de-REGISTER wait. */
+    private final Object mDeregTimeout = new Object();
+    private long mDeregSinceMs;
 
     /* Published by the registration thread for callers on other threads. */
     private volatile Network mImsNetwork;
@@ -378,6 +384,11 @@ public class ImsRegistrationController {
      * any call that holds the stack, then this runs again.
      */
     private void evaluateActivation(String reason) {
+        if (mDereg.latchActivation(reason)) {
+            Log.i(TAG, "slot=" + mSlotId + " activation change reason=" + reason
+                    + " imsEnabled=" + mImsEnabled + " decided after the de-REGISTER");
+            return;
+        }
         int activeSubId = SipClient.activeSubscriptionId(mContext, mSlotId);
         SlotActivation.Action action =
                 SlotActivation.decide(mImsEnabled, activeSubId, mRunningSubId);
@@ -411,7 +422,8 @@ public class ImsRegistrationController {
                 Log.i(TAG, "slot=" + mSlotId + " subscription changed subId=" + mRunningSubId
                         + " -> " + activeSubId + " — restarting registration");
                 stopOnRegThread();
-                startOnRegThread(activeSubId, reason);
+                /* The new subscription starts once the old one's de-REGISTER ended. */
+                if (!mDereg.latchActivation(reason)) startOnRegThread(activeSubId, reason);
                 break;
             case STOP:
                 Log.i(TAG, "slot=" + mSlotId + " stop reason=" + reason
@@ -433,9 +445,16 @@ public class ImsRegistrationController {
         Log.i(TAG, "slot=" + mSlotId + " registration idle: no active subscription");
     }
 
-    /** The subscription went away under a running attempt: stop without a retry. */
+    /**
+     * The subscription went away under a running attempt: stop without a
+     * retry. The SIM is unreadable, so no de-REGISTER.
+     */
     private void idleNoSubscription() {
-        stopOnRegThread();
+        releaseRunState();
+        tearDown();
+        releaseImsNetwork();
+        armNextCheck();
+        publishState();
         logIdle();
     }
 
@@ -456,7 +475,21 @@ public class ImsRegistrationController {
         publishState();
     }
 
+    /**
+     * Deliberate stop (IMS disabled, feature removed, subscription gone or
+     * changed): the binding is de-REGISTERed before the stack goes down, see
+     * {@link Deregistration}.
+     */
     private void stopOnRegThread() {
+        boolean bindingLive = mState.isRegistered() && mImsNetwork != null;
+        releaseRunState();
+        mDereg.stop(bindingLive);
+        armNextCheck();
+        publishState();
+    }
+
+    /** Ends the running state and the signals that would act on it. */
+    private void releaseRunState() {
         mState.setRunning(false);
         mRunningSubId = SlotActivation.NO_SUBSCRIPTION;
         mWaitingForSim = false;
@@ -473,18 +506,18 @@ public class ImsRegistrationController {
             }
             mTelCallback = null;
         }
-        if (mNetCallback != null) {
-            try { mCm.unregisterNetworkCallback(mNetCallback); } catch (Exception e) {}
-            mNetCallback = null;
-        }
         if (mWakeSignalsRegistered) {
             try { mContext.unregisterReceiver(mWakeSignalReceiver); } catch (Exception e) {}
             try { mContext.unregisterReceiver(mSimStateReceiver); } catch (Exception e) {}
             mWakeSignalsRegistered = false;
         }
-        tearDown();
-        armNextCheck();
-        publishState();
+    }
+
+    /** Releases the IMS PDN request; last step of a stop, a de-REGISTER needs the PDN. */
+    private void releaseImsNetwork() {
+        if (mNetCallback == null) return;
+        try { mCm.unregisterNetworkCallback(mNetCallback); } catch (Exception e) {}
+        mNetCallback = null;
     }
 
     /** Lapse checks on the moments a sleeping device comes back, and the SIM load. */
@@ -561,6 +594,16 @@ public class ImsRegistrationController {
 
     private void onImsPdnLost(Network n) {
         Log.w(TAG, "IMS PDN onLost " + n);
+        if (!mState.isRunning()) {
+            /* Stopping: the de-REGISTER has no path any more. */
+            mImsNetwork = null;
+            mPcscfs = null;
+            if (mDereg.isWaiting()) {
+                onDeregisterOutcome(mDereg.generation(), Deregistration.Outcome.PDN_LOST,
+                        "IMS PDN lost");
+            }
+            return;
+        }
         /* SRVCC is unreachable on this device (no IRadioIms), so a call on
          * the lost PDN is dropped locally instead of staying silent. */
         HamelinPortsMmTelFeature feature = mMmTelFeature;
@@ -582,6 +625,9 @@ public class ImsRegistrationController {
         List<InetAddress> pcscfs = lp.getPcscfServers();
         String iface = lp.getInterfaceName();
         Log.i(TAG, "IMS PDN props: iface=" + iface + " pcscfs=" + pcscfs);
+        /* The callback outlives the running state while a de-REGISTER is
+         * waited for; it must not start a registration then. */
+        if (!mState.isRunning()) return;
         boolean ifaceSwapped = mLastBoundIface != null
                 && iface != null
                 && !iface.equals(mLastBoundIface);
@@ -1006,17 +1052,159 @@ public class ImsRegistrationController {
         }
     }
 
-    /** Drops the registration and everything tied to the current stack. */
+    /**
+     * Drops the registration and everything tied to the current stack. For a
+     * transient loss (PDN lost, iface swap, stuck PDN) whose re-registration
+     * follows: the modem is not told.
+     */
     private void tearDown() {
+        withdrawBinding(false);
+        stopStackAndReleaseSa();
+        releaseWakeLock("teardown");
+    }
+
+    /**
+     * Ends the registration for MO requests and the framework and starts a
+     * new generation, which drops every later callback of the current stack;
+     * returns it. The stack itself keeps running.
+     *
+     * @param deliberate IMS stops on purpose: the modem is told too
+     */
+    private int withdrawBinding(boolean deliberate) {
         logNewSaOutcome("no answer before the tear-down");
-        mState.invalidate();
+        int gen = mState.invalidate();
         /* Before the stack goes down: no MO request may still see a binding. */
         publishSnapshot(SystemClock.elapsedRealtime());
         mHandler.removeCallbacksAndMessages(mDelayedRegWork);
         mAssociatedUri = null;
-        reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, 0, false);
-        stopStackAndReleaseSa();
-        releaseWakeLock("teardown");
+        if (deliberate) {
+            reportStopped();
+        } else {
+            reportDeregistered(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, 0, false);
+        }
+        return gen;
+    }
+
+    /**
+     * IMS stops on purpose. The modem is told even if the framework already
+     * saw a deregistration: a transient tear-down leaves it at registered,
+     * and with IMS gone it must stop preferring IMS for voice and SMS.
+     */
+    private void reportStopped() {
+        if (mFrameworkRegistered) {
+            mFrameworkRegistered = false;
+            mRegImpl.onDeregistered(
+                    new ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, 0));
+        }
+        try {
+            mModemBridge.sendRegistration(mSlotId, /*registered=*/ false,
+                    currentModemBridgeRat(), /*volte=*/ false, /*smsIp=*/ false,
+                    /*video=*/ false, /*impuUri=*/ null);
+            mModemBridge.sendPreference(mSlotId, /*volte=*/ false, /*video=*/ false,
+                    /*smsOverIms=*/ false);
+        } catch (android.os.RemoteException e) {
+            Log.w(TAG, "modem-bridge stop notify failed", e);
+        }
+    }
+
+    /**
+     * Queues the de-REGISTER of {@code gen}'s binding. Its listener replaces
+     * the registration's before the request is queued, so every outcome is
+     * tagged with {@code gen}.
+     */
+    private boolean sendDeregister(int gen) {
+        mDeregSinceMs = SystemClock.elapsedRealtime();
+        String securityClient = deregisterSecurityClient();
+        mStack.setRegistrationListener(newDeregistrationListener(gen));
+        boolean queued = mStack.removeRegistration(securityClient);
+        Log.i(TAG, "de-REGISTER queued=" + queued + " gen=" + gen + " waitS="
+                + Deregistration.TIMEOUT_MS / 1000);
+        return queued;
+    }
+
+    /**
+     * Security-Client of the de-REGISTER: new SPIs and port-c, same port-s
+     * (TS 33.203 §7.4), as for a re-registration. Telefonica DE answers a
+     * REGISTER that repeats the registration's offer with 503 but one with a
+     * new offer with 200. The request still travels over the current SAs;
+     * none is installed for the new offer.
+     */
+    private String deregisterSecurityClient() {
+        SecurityClientOffer current = mSecurityOffer;
+        if (current == null) return null;
+        SecurityClientOffer next = current.forReRegistration(new Random());
+        Log.i(TAG, "de-REGISTER offers a new Security-Client (port-c " + current.portC
+                + " -> " + next.portC + ", port-s " + next.portS + " kept)");
+        return next.headerValue();
+    }
+
+    private RegistrationListener newDeregistrationListener(int gen) {
+        return new RegistrationListener() {
+            @Override public void onRegistered(String associatedUri) {
+                /* A refresh in flight when the de-REGISTER was queued; DUM
+                 * sends the de-REGISTER after it. */
+                mHandler.post(() -> Log.i(TAG, "refresh 200 OK during the de-REGISTER gen="
+                        + gen + " ignored"));
+            }
+            @Override public void onDeregistered(int statusCode, String reason,
+                                                 int retryAfterSec, boolean fromWire) {
+                mHandler.post(() -> onDeregisterOutcome(gen,
+                        Deregistration.outcomeOf(statusCode),
+                        statusCode + " " + reason + " fromWire=" + fromWire));
+            }
+            @Override public void onRemoved(int statusCode, boolean fromWire) {
+                mHandler.post(() -> onDeregisterOutcome(gen,
+                        Deregistration.outcomeOf(statusCode),
+                        "removed " + statusCode + " fromWire=" + fromWire));
+            }
+        };
+    }
+
+    /** Ends the de-REGISTER wait of {@code gen}; a late or repeated outcome is dropped. */
+    private void onDeregisterOutcome(int gen, Deregistration.Outcome outcome, String detail) {
+        if (!mDereg.isWaitingFor(gen)) {
+            Log.i(TAG, "dropping de-REGISTER outcome " + outcome + " (" + detail
+                    + ") of gen=" + gen);
+            return;
+        }
+        Log.i(TAG, "de-REGISTER " + outcome + " (" + detail + ") gen=" + gen + " afterMs="
+                + (SystemClock.elapsedRealtime() - mDeregSinceMs) + " — stopping the stack");
+        mDereg.finish(gen, outcome);
+        armNextCheck();
+        publishState();
+    }
+
+    /** The controller's side of {@link Deregistration}; runs on the registration thread. */
+    private final class DeregistrationSteps implements Deregistration.Steps {
+        @Override public int withdrawBinding() {
+            return ImsRegistrationController.this.withdrawBinding(true);
+        }
+        @Override public void holdWakeLock(long boundMs) {
+            acquireWakeLock(boundMs, "de-REGISTER");
+        }
+        @Override public void armTimeout(int generation, long delayMs) {
+            mHandler.postAtTime(() -> onDeregisterOutcome(generation,
+                    Deregistration.Outcome.TIMED_OUT, "no answer"),
+                    mDeregTimeout, SystemClock.uptimeMillis() + delayMs);
+        }
+        @Override public void cancelTimeout() {
+            mHandler.removeCallbacksAndMessages(mDeregTimeout);
+        }
+        @Override public boolean sendDeregister(int generation) {
+            return ImsRegistrationController.this.sendDeregister(generation);
+        }
+        @Override public void stopStackAndReleaseSa() {
+            ImsRegistrationController.this.stopStackAndReleaseSa();
+        }
+        @Override public void releaseImsNetwork() {
+            ImsRegistrationController.this.releaseImsNetwork();
+        }
+        @Override public void releaseWakeLock() {
+            ImsRegistrationController.this.releaseWakeLock("stop");
+        }
+        @Override public void reevaluateActivation(String reason) {
+            evaluateActivation(reason);
+        }
     }
 
     private void reportDeregistered(int reasonCode, int sipCode, boolean notifyModem) {

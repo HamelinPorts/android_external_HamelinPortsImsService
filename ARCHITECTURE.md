@@ -91,7 +91,11 @@ bridge implementation.
   path (the tunnel looks up, the P-CSCF does not answer) is reported as
   deregistration reason 1402, and QNS hands IMS over to cellular. An
   IMS-PDN watchdog (exact alarm) re-requests a PDN stuck without a
-  CONNECTED transport.
+  CONNECTED transport. A deliberate stop (IMS disabled, feature removed,
+  subscription gone or changed) tells the framework and the modem first,
+  then de-REGISTERs the binding and waits at most 4 s for the answer
+  before it stops the stack and releases the IMS PDN; transient losses
+  (PDN lost, iface swap) tear down without a de-REGISTER.
 - `CarrierConfigInjector.java` — one per process: pushes the carrier-config
   overrides (kernel-supported IPsec algorithms, DPD interval, the QNS
   fallback rules, per-carrier assets) as a persistent override.
@@ -100,9 +104,10 @@ bridge implementation.
   subscription, credential status → retry or idle), `AttemptReadiness`
   (no IMS network handle, P-CSCF or credentials → the attempt is not sent
   and goes through the retry budget), `IwlanFallbackTracker` (transport
-  failures on IWLAN → when to report, pending, taken / not taken) and
-  `ImsPdnWatchdogPolicy` (when the watchdog tears down); pure Java,
-  host-tested.
+  failures on IWLAN → when to report, pending, taken / not taken),
+  `ImsPdnWatchdogPolicy` (when the watchdog tears down) and
+  `Deregistration` (order and bounded wait of a deliberate stop); pure
+  Java, host-tested.
 - `config/` — `IwlanDpdInterval`, `IwlanFallbackPolicy` (the property → the
   QNS rule arrays, or empty arrays to clear stale ones) and
   `CarrierConfigPushLedger` (when an override is pushed again); pure Java,
@@ -128,7 +133,7 @@ bridge implementation.
 Native bridge between the Java service and reSIProcate. Hosts the
 `SipStack` and `DialogUsageManager`, wires registration/INVITE/MESSAGE
 handlers, exposes JNI methods for outbound REGISTER, INVITE, ACK, BYE,
-re-INVITE, MESSAGE, refresh.
+re-INVITE, MESSAGE, refresh, de-REGISTER.
 
 Every socket the stack creates passes a per-slot socket hook that pins it
 with `android_setsocknetwork` to the slot's IMS network (TCP sockets also get
