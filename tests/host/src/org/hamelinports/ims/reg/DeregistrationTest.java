@@ -110,9 +110,13 @@ public class DeregistrationTest {
         }
     }
 
-    /** A 401 is final: one de-REGISTER, no second request with a new AKA. */
+    /**
+     * A 401 ends the stop and the policy asks for no second de-REGISTER.
+     * That the stack itself runs no new AKA on it is the native one-AKA
+     * guard's job (HamelinPortsImsAuthManager), not covered here.
+     */
     @Test
-    public void unauthorizedIsDoneWithoutReauthentication() {
+    public void unauthorizedEndsTheStopWithoutASecondDeregister() {
         mDereg.stop(true);
         mDereg.finish(GEN, Deregistration.outcomeOf(401));
         assertFalse(mDereg.finish(GEN, Deregistration.outcomeOf(401)));
