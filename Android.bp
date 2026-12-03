@@ -25,11 +25,11 @@ android_app {
     },
 }
 
-// Host unit tests of the registration policy, slot activation, the IWLAN
-// DPD interval and fallback, the carrier-config push ledger, the PDN
-// watchdog, the Security-Client offer, the ESP integrity key, the SA SPI
-// checks, the SA set-up rollback and the MO SMS outcome (pure Java, no
-// device):
+// Host unit tests of the registration policy, slot activation, the
+// deliberate stop's de-REGISTER, the IWLAN DPD interval and fallback, the
+// carrier-config push ledger, the PDN watchdog, the Security-Client offer,
+// the ESP integrity key, the SA SPI checks, the SA set-up rollback and the
+// MO SMS outcome (pure Java, no device):
 //   atest --host HamelinPortsImsPolicyTests
 java_test_host {
     name: "HamelinPortsImsPolicyTests",
