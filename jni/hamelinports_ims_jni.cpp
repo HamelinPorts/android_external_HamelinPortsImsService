@@ -3478,7 +3478,8 @@ public:
                        const std::string& instanceId,
                        const std::string& pcscfHost,
                        int    pcscfCleartextPort,   /* 5060 for round 1 */
-                       const std::string& securityClient) {
+                       const std::string& securityClient,
+                       const std::string& userAgent) {
         std::lock_guard<std::mutex> g(mMu);
         if (!mStarted || !mDum) {
             LOGE("startRegister: bridge not started");
@@ -3491,12 +3492,10 @@ public:
                                        resip::Data("AKA")); /* placeholder */
             mProf->setDefaultRegistrationTime(expirySec);
             mProf->setInstanceId(resip::Data(instanceId));
-            /* Set a User-Agent the Mavenir P-CSCF accepts. Some
-             * P-CSCFs gatekeep on the User-Agent string and reject
-             * unknown ones with 404 on MESSAGE / INVITE. Until we
-             * know exactly which substring the policy matches, use
-             * a known-accepted value. */
-            mProf->setUserAgent(resip::Data("SM-A515F-WI1 Samsung IMS 6.0"));
+            /* Some P-CSCFs reject unknown User-Agents with 404 on
+             * MESSAGE / INVITE; the device configures one its carrier
+             * accepts (Java SipUserAgent checked it for header safety). */
+            mProf->setUserAgent(resip::Data(userAgent));
 
             /* Java owns the IWLAN CRLF wakeup cadence on the registered
              * protected client flow. Do not enable generic DUM keepalives:
@@ -4822,7 +4821,7 @@ Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeStartRegister(
         jstring jImpi, jstring jImpu, jstring jDomain,
         jint expirySec, jstring jInstanceId,
         jstring jPcscfHost, jint pcscfCleartextPort,
-        jstring jSecurityClient)
+        jstring jSecurityClient, jstring jUserAgent)
 {
     BRIDGE_OR(JNI_FALSE);
     try {
@@ -4834,7 +4833,8 @@ Java_org_hamelinports_ims_sip_HamelinPortsSipStack_nativeStartRegister(
                 jstrUtf(env, jInstanceId),
                 jstrUtf(env, jPcscfHost),
                 pcscfCleartextPort,
-                jstrUtf(env, jSecurityClient))
+                jstrUtf(env, jSecurityClient),
+                jstrUtf(env, jUserAgent))
                 ? JNI_TRUE : JNI_FALSE;
     } catch (...) { return JNI_FALSE; }
 }

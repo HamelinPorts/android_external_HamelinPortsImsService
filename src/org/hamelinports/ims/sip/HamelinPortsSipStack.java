@@ -65,7 +65,7 @@ public final class HamelinPortsSipStack {
             String impi, String impu, String domain,
             int expirySec, String instanceId,
             String pcscfHost, int pcscfCleartextPort,
-            String securityClient);
+            String securityClient, String userAgent);
     private static native void nativeConfigureIwlanKeepalive(int slotId, boolean enabled);
     private static native boolean nativeSendKeepalive(int slotId, int sequence);
     private static native boolean nativeRefreshRegister(int slotId, String securityClient, boolean livenessOnly);
@@ -401,6 +401,8 @@ public final class HamelinPortsSipStack {
      *
      * @param pcscfCleartextPort the P-CSCF port for REGISTER 1
      *                           (typically 5060)
+     * @param userAgent          the User-Agent of every request
+     *                           ({@link SipUserAgent})
      * @return true if REGISTER 1 was queued; the outcome arrives via
      *         the registration handler in native logs (logcat tag
      *         LineageIms-JNI).
@@ -408,12 +410,12 @@ public final class HamelinPortsSipStack {
     public boolean startRegister(String impi, String impu, String domain,
                                  int expirySec, String instanceId,
                                  String pcscfHost, int pcscfCleartextPort,
-                                 String securityClient) {
+                                 String securityClient, String userAgent) {
         if (!sNativeAvailable) return false;
         try {
             return nativeStartRegister(mSlotId, impi, impu, domain, expirySec,
                                        instanceId, pcscfHost, pcscfCleartextPort,
-                                       securityClient);
+                                       securityClient, userAgent);
         } catch (UnsatisfiedLinkError e) {
             return false;
         }

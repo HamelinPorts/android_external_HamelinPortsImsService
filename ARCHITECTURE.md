@@ -124,7 +124,10 @@ bridge implementation.
   outcome (`sip/PendingMoSms`); all three pure Java, host-tested.
 - `sip/` — SIP/SDP helpers, native handle lifetimes,
   `HamelinPortsSipStack` (the JNI front door), `SecurityClientOffer` (the
-  UE's SPIs and ports in Security-Client; pure Java, host-tested).
+  UE's SPIs and ports in Security-Client; pure Java, host-tested),
+  `SipUserAgent` (the User-Agent from `persist.lineage.ims.user_agent`,
+  set by the device for carriers that admit only known User-Agents, else
+  the neutral `HamelinPortsIms/1.0`; pure Java, host-tested).
 - `net/` — IPsec SA setup helpers, ESP routing fix.
 - `modem/` — bridge factory + AIDL-side proxies (see below).
 

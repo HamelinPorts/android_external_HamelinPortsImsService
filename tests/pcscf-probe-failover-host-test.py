@@ -59,6 +59,7 @@ public class PcscfProbe {
  static class Network {int binds;long getNetworkHandle(){return 42;}void bindSocket(Socket socket){binds++;}}
  static class SipClient {static class Credentials {String imsi="synthetic",domain="example.invalid",imeiUrn="synthetic";}}
  static class SecurityClientOffer {int portC=40000,portS=40001;static SecurityClientOffer fresh(Random r,SecurityClientOffer prev){return new SecurityClientOffer();} SecurityClientOffer withReservedSpis(int c,int s){return this;}String headerValue(){return "synthetic-security";}}
+ static class SipUserAgent {static final String PROPERTY="synthetic";static String fromProperty(String v){return v;}}
  static class HamelinPortsAkaProviderImpl {HamelinPortsAkaProviderImpl(Object c,int slot,SecurityClientOffer s,InetAddress p,InetAddress a,String ip,IpsecHelper.IpsecResult reserved){}}
  static class IpsecHelper {static class Spi {int getSpi(){return 50000;}}static class IpsecResult {Spi inSpi=new Spi(),inSpiS=new Spi();void close(){}}static IpsecResult reserveInbound(Object c,InetAddress a,SecurityClientOffer p){return new IpsecResult();}}
  static class Stack {
@@ -66,7 +67,7 @@ public class PcscfProbe {
   void configureIwlanKeepalive(boolean enabled){}
   boolean start(long handle){starts++;return true;}boolean addSipTransports(String ip,int c,int s){transports++;return true;}
   void setAkaProvider(Object provider){}void setRegistrationListener(Object listener){}
-  boolean startRegister(String i,String u,String d,int e,String urn,String p,int port,String sec){registers++;return true;}
+  boolean startRegister(String i,String u,String d,int e,String urn,String p,int port,String sec,String ua){registers++;return true;}
  }
  static class TelephonyManager {static final int DATA_CONNECTED=2;}
  static class State {long until;void deferFresh(long value){until=value;}}

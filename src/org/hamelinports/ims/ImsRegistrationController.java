@@ -43,6 +43,7 @@ import org.hamelinports.ims.sip.HamelinPortsSipStack;
 import org.hamelinports.ims.sip.RegistrationListener;
 import org.hamelinports.ims.sip.SecurityClientOffer;
 import org.hamelinports.ims.sip.SipClient;
+import org.hamelinports.ims.sip.SipUserAgent;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -1813,10 +1814,12 @@ public class ImsRegistrationController {
         if (expiresSec < MIN_REQUESTED_EXPIRES_SEC) expiresSec = MIN_REQUESTED_EXPIRES_SEC;
         mRequestedExpiresSec = expiresSec;
         Log.i(TAG, "REGISTER request Expires=" + expiresSec + " s");
+        String userAgent = SipUserAgent.fromProperty(
+                android.os.SystemProperties.get(SipUserAgent.PROPERTY));
         boolean queued = mStack.startRegister(
                 impi, impu, creds.domain,
                 expiresSec, creds.imeiUrn,
-                pcscfHost, 5060, securityClient);
+                pcscfHost, 5060, securityClient, userAgent);
         Log.i(TAG, "REGISTER 1 queued=" + queued + " gen=" + gen);
         return queued;
     }
