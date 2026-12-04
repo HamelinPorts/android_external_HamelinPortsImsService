@@ -1281,17 +1281,22 @@ public class ImsRegistrationController {
      * (TS 33.203 §7.4), as for a re-registration. Telefonica DE answers a
      * REGISTER that repeats the registration's offer with 503 but one with a
      * new offer with 200. The request still travels over the current SAs;
-     * none is installed for the new offer. After a refresh the SAs in use are
-     * the refresh pair's, so the new offer is made relative to that pair.
+     * none is installed for the new offer.
      */
     private String deregisterSecurityClient() {
-        SecurityClientOffer current = mAkaProvider != null
-                ? mAkaProvider.currentOffer() : mSecurityOffer;
+        SecurityClientOffer current = offerInUse();
         if (current == null) return null;
         SecurityClientOffer next = current.forReRegistration(new java.security.SecureRandom());
-        Log.i(TAG, "de-REGISTER offers a new Security-Client (port-c " + current.portC
-                + " -> " + next.portC + ", port-s " + next.portS + " kept)");
+        Log.i(TAG, "SECURITY_OFFER outcome=DEREGISTER_NEW new_spis new_port_c same_port_s");
         return next.headerValue();
+    }
+
+    /**
+     * The offer of the SAs in use: after a refresh that is the refresh pair's
+     * (every refresh offers new SPIs and port-c), else the registration's.
+     */
+    private SecurityClientOffer offerInUse() {
+        return mAkaProvider != null ? mAkaProvider.currentOffer() : mSecurityOffer;
     }
 
     private RegistrationListener newDeregistrationListener(int gen) {

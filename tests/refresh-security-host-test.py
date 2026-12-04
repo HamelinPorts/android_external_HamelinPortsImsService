@@ -11,7 +11,10 @@ SRC = APP / 'src/org/hamelinports/ims'
 SOURCE = (SRC / 'ImsRegistrationController.java').read_text()
 PROVIDER = 'sip/HamelinPortsAkaProviderImpl.java'
 PROVIDER_SOURCE = (SRC / PROVIDER).read_text()
-IPSEC_SPIES = runpy.run_path(str(APP / 'tests/security-registration-host-test.py'))['stubs']
+# This driver steers its own SystemClock.
+IPSEC_SPIES = {name: body for name, body in
+               runpy.run_path(str(APP / 'tests/security-registration-host-test.py'))['stubs'].items()
+               if name != 'android/os/SystemClock.java'}
 
 
 def fragment(marker):
@@ -32,7 +35,7 @@ MARKERS = (
     'private void scheduleRefreshSaRetire(', 'private void retireRefreshSas(',
     'private void recordRefreshSaRetired(',
     'private void handleCallEnded(', 'private void stopStackAndReleaseSa(',
-    'private void releaseDrainingSa(',
+    'private void releaseDrainingSa(', 'private SecurityClientOffer offerInUse(',
 )
 
 PROGRAM = '''package org.hamelinports.ims;
@@ -145,6 +148,7 @@ public class RefreshSecurityTest {
                 IpSecManager.failAt = -1;
             }
         }
+        SecurityClientOffer currentOffer() { return provider.currentOffer(); }
         long nextRefreshRetireAtMs() { return provider.nextRefreshRetireAtMs(); }
         int retireRefreshSas(long now, boolean callActive) {
             int count = provider.retireRefreshSas(now, callActive);
@@ -167,6 +171,8 @@ public class RefreshSecurityTest {
     final List<HamelinPortsAkaProviderImpl> mDrainingSaProviders = new ArrayList<>();
     final HamelinPortsAkaProviderImpl original;
     HamelinPortsAkaProviderImpl mAkaProvider;
+    /** Stands for the registration attempt's offer; never the provider's. */
+    final SecurityClientOffer mSecurityOffer = SecurityClientOffer.initial(new Random(9));
     final RegistrationState mState = new RegistrationState();
     final IwlanKeepaliveState mKeepalive = new IwlanKeepaliveState();
     final RefreshPolicy.SecurityRetryBudget mSecurityRetries = new RefreshPolicy.SecurityRetryBudget();
@@ -256,10 +262,15 @@ public class RefreshSecurityTest {
         var test = new RefreshSecurityTest(liveness);
         long oldLease = test.mState.usableUntilMs();
         if (liveness) test.mState.onKeepaliveSuspect(test.mState.generation(), SystemClock.now);
+        SecurityClientOffer registered = test.offerInUse();
+        check(registered == test.original.currentOffer(), "de-REGISTER base is the AKA offer");
         test.send(liveness);
         test.handleRegistered(test.mState.generation()-1, null);
         check(test.original.pending && test.original.switched == 0, "stale 200 ignored");
+        check(test.offerInUse() == registered, "pending refresh is not in use");
         test.ok();
+        check(test.offerInUse() != registered && test.offerInUse() == test.original.currentOffer(),
+                "de-REGISTER base follows the refresh pair");
         check(test.original.switched == 1 && test.mDiag.mRefreshSaSwitched == 1
                 && test.published.isUsable(SystemClock.now) && test.arms == 1, "switch on 200");
         check(test.mState.pathHealth() == RegistrationState.PathHealth.HEALTHY
@@ -484,7 +495,8 @@ def run(methods, provider=PROVIDER_SOURCE):
             'IwlanFallbackTracker', 'IwlanKeepaliveState')]
         production += [SRC / name for name in ('sip/SecurityClientOffer.java', 'sip/AkaProvider.java',
                                                'sip/AkaResult.java', 'net/IpsecHelper.java',
-                                               'net/IntegrityAlgorithm.java')]
+                                               'net/IntegrityAlgorithm.java', 'net/SaParameters.java',
+                                               'net/SaTransaction.java')]
         built = subprocess.run(['javac', '-d', td, *tmp.rglob('*.java'), *production],
                                capture_output=True, text=True)
         assert built.returncode == 0, built.stderr
@@ -518,6 +530,8 @@ def main():
              'reservation failure is not a transport failure'),
             ('shared-rule-removed', 'provider.close(removeRoutingRule);', 'provider.close(true);',
              'close once and keep shared rule'),
+            ('deregister-registration-offer', 'mAkaProvider.currentOffer() : mSecurityOffer',
+             'mSecurityOffer : mSecurityOffer', 'de-REGISTER base is the AKA offer'),
         ]
         for label, before, after, assertion in cases:
             assert methods.count(before) == 1, label

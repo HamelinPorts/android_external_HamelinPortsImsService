@@ -163,7 +163,7 @@ def main():
                if 'hamelinports::maskedLogValue' in call and call not in native]
     assert 'ExceptionDescribe' not in native_source, 'raw JNI exception diagnostics remain'
     callback_logs=re.findall(r'LOGE\("JNI callback failed"\);',native_source)
-    assert len(callback_logs)==12, 'JNI diagnostic fixture drift'
+    assert len(callback_logs)==13, 'JNI diagnostic fixture drift'
     native+=callback_logs
     helper = (SRC / 'LogPrivacy.java').read_text()
     assert java_run(java, helper) == native_run(native, diagnostics) == 0

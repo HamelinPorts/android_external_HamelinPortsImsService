@@ -24,7 +24,7 @@ struct BridgeSpy {
  struct Cache {bool securityServerInvalid=false;} mAkaCache;HandlerSpy mRegHandler;
  struct Offer {
   resip::Data current() const {
-   return resip::Data("ipsec-3gpp;alg=hmac-md5-96;ealg=null");
+   return resip::Data("ipsec-3gpp;alg=hmac-md5-96;ealg=null;spi-c=1000;spi-s=1001;port-c=7101;port-s=7100");
   }
  };
  std::shared_ptr<Offer> mRegisterSecurityClient = std::make_shared<Offer>();

@@ -1194,7 +1194,7 @@ private:
                                     fromWire ? JNI_TRUE : JNI_FALSE);
             }
         }
-        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        if (env->ExceptionCheck()) { LOGE("JNI callback failed"); env->ExceptionClear(); }
         if (attached) gJvm->DetachCurrentThread();
     }
 };

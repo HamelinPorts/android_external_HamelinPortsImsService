@@ -16,7 +16,8 @@ import java.net.InetAddress;
  * {@link #reserveInbound} reserves the UE's inbound SPIs before REGISTER,
  * {@link #setupTransportMode} builds the SAs on them after the 401.
  *
- * <p>SPIs are unsigned 32-bit values held in an int; logs print them unsigned.
+ * <p>SPIs are unsigned 32-bit values held in an int. They identify the
+ * subscriber's SAs, so no SPI value reaches the log.
  */
 public final class IpsecHelper {
     private static final String TAG = "HamelinPortsIms";
@@ -86,8 +87,7 @@ public final class IpsecHelper {
                 reservation.inSpiS = spiS;
                 reservation.mReservedAtMs = SystemClock.elapsedRealtime();
                 tx.commit();
-                Log.i(TAG, "IPsec inbound SPIs reserved: spiC=" + unsigned(c)
-                        + " spiS=" + unsigned(s) + " attempts=" + (attempt + 1));
+                Log.i(TAG, "IPsec inbound SPIs reserved: attempts=" + (attempt + 1));
                 return reservation;
             }
         }
@@ -123,6 +123,9 @@ public final class IpsecHelper {
             IntegrityAlgorithm integrity,
             IpsecResult reservation) throws Exception {
         /* Before any allocation: a bad set must not leave half an SA behind. */
+        if (integrity == null) {
+            throw new IllegalArgumentException("no integrity algorithm");
+        }
         SaParameters.validate(serverSpiC, serverSpiS, ueSpiC, ueSpiS);
         if (reservation.inSpi == null || reservation.inSpiS == null
                 || reservation.inSpi.getSpi() != ueSpiC || reservation.inSpiS.getSpi() != ueSpiS) {
@@ -134,10 +137,7 @@ public final class IpsecHelper {
 
         IpSecManager ism = ctx.getSystemService(IpSecManager.class);
 
-        /* SPIs only: the integrity key must never reach the log. */
-        Log.i(TAG, "IPsec setup: alg=" + integrity.secAgreeName
-                + " serverSpiS=" + unsigned(serverSpiS) + " serverSpiC=" + unsigned(serverSpiC)
-                + " ueSpiC=" + unsigned(ueSpiC) + " ueSpiS=" + unsigned(ueSpiS));
+        Log.i(TAG, "IPsec setup: alg=" + integrity.secAgreeName);
 
         /* IpSecAlgorithm keeps its own copy of the key. */
         IpSecAlgorithm auth = integrity.withEspKey(ik, key -> new IpSecAlgorithm(
@@ -150,19 +150,19 @@ public final class IpsecHelper {
             IpSecTransform outTransform = tx.add(new IpSecTransform.Builder(ctx)
                     .setAuthentication(auth)
                     .buildTransportModeTransform(localAddr, outSpi));
-            Log.i(TAG, "IPsec outbound SA created: SPI=" + unsigned(serverSpiS));
+            Log.i(TAG, "IPsec outbound SA created (server spi-s)");
 
             // Inbound SA #1: P-CSCF responses on the client connection use spi-c.
             IpSecTransform inTransform = tx.add(new IpSecTransform.Builder(ctx)
                     .setAuthentication(auth)
                     .buildTransportModeTransform(pcscfAddr, reservation.inSpi));
-            Log.i(TAG, "IPsec inbound SA #1 (spiC) created: SPI=" + unsigned(ueSpiC));
+            Log.i(TAG, "IPsec inbound SA #1 created (UE spi-c)");
 
             // Inbound SA #2: P-CSCF server-initiated requests (NOTIFY) use spi-s.
             IpSecTransform inTransformS = tx.add(new IpSecTransform.Builder(ctx)
                     .setAuthentication(auth)
                     .buildTransportModeTransform(pcscfAddr, reservation.inSpiS));
-            Log.i(TAG, "IPsec inbound SA #2 (spiS) created: SPI=" + unsigned(ueSpiS));
+            Log.i(TAG, "IPsec inbound SA #2 created (UE spi-s)");
 
             // Outbound SA #2 (SA3): for server socket responses (SYN-ACK to NOTIFY).
             // UE:portS → PCSCF:portC, encrypted with P-CSCF's spiC.
@@ -171,7 +171,7 @@ public final class IpsecHelper {
             IpSecTransform outTransformS = tx.add(new IpSecTransform.Builder(ctx)
                     .setAuthentication(auth)
                     .buildTransportModeTransform(localAddr, outSpiS));
-            Log.i(TAG, "IPsec outbound SA #2 (serverSpiC) created: SPI=" + unsigned(serverSpiC));
+            Log.i(TAG, "IPsec outbound SA #2 created (server spi-c)");
 
             reservation.outSpi = outSpi;
             reservation.outTransform = outTransform;
@@ -221,13 +221,8 @@ public final class IpsecHelper {
             reservation.inTransformS = inTransformS;
             tx.commit();
         }
-        Log.i(TAG, "IPsec: 2 refresh inbound SAs built: spiC=" + unsigned(reservation.inSpi.getSpi())
-                + " spiS=" + unsigned(reservation.inSpiS.getSpi())
-                + " reservation age=" + reservation.reservationAgeMs() + " ms");
-    }
-
-    private static String unsigned(int spi) {
-        return Integer.toUnsignedString(spi);
+        Log.i(TAG, "IPsec: 2 refresh inbound SAs built, reservation age="
+                + reservation.reservationAgeMs() + " ms");
     }
 
     private static String ipSecName(IntegrityAlgorithm integrity) {

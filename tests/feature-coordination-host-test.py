@@ -54,7 +54,8 @@ STUBS = {
 'org/hamelinports/ims/ImsRegistrationController': '''public class ImsRegistrationController {
  public void onCallEnded(){}
  final Stack sip=new Stack(); public Stack stack(){return sip;} public void setImsEnabled(boolean b,String s){}
- public static class Stack { public int rejects; public void rejectIncomingCall(String id,int status){rejects++;}
+ public boolean refusing; public boolean isRefusingIncomingCalls(){return refusing;}
+ public static class Stack { public int rejects,lastStatus; public void rejectIncomingCall(String id,int status){rejects++;lastStatus=status;}
  public void setIncomingCallListener(Object l){} public void clearIncomingCallListenerIfSelf(Object l){} } }''',
 'org/hamelinports/ims/HamelinPortsSmsImpl': '''public class HamelinPortsSmsImpl extends android.telephony.ims.stub.ImsSmsImplBase {
  public HamelinPortsSmsImpl(ImsRegistrationController r){} }''',
@@ -111,8 +112,17 @@ public class FeatureProbe {
   f.onIncomingInvite(String.valueOf(2),"","",0,0,0,0,"","",null);
   check(reg.sip.rejects==1,"third MT rejected");
   check(HamelinPortsIncomingCallSession.constructed==constructed,"incoming capacity rejects before allocating a third session");
+  final int stopStatus=org.hamelinports.ims.reg.Deregistration.INCOMING_CALL_REJECT_STATUS;
+  reg.refusing=true;f.onIncomingInvite(String.valueOf(21),"","",0,0,0,0,"","",null);
+  check(reg.sip.rejects==2&&reg.sip.lastStatus==stopStatus,"stopping IMS refuses MT before the capacity check");
+  reg.refusing=false;
   f.onIncomingCancelled(String.valueOf(1),487);
   check(mt.canceled==1 && mo.coordinator.snapshot().size()==1 && !mo.silent,"waiting cancel preserves MO");
+  constructed=HamelinPortsIncomingCallSession.constructed;
+  reg.refusing=true;f.onIncomingInvite(String.valueOf(22),"","",0,0,0,0,"","",null);
+  check(reg.sip.rejects==3&&reg.sip.lastStatus==stopStatus
+        &&HamelinPortsIncomingCallSession.constructed==constructed,"stopping IMS refuses MT with capacity free");
+  reg.refusing=false;
   f.onIncomingInvite(String.valueOf(3),"","",0,0,0,0,"","",null);
   mt=(HamelinPortsIncomingCallSession)MmTelFeature.incoming; mt.established=true; mo.held=true;
   final int[] callback={0};
@@ -194,6 +204,7 @@ MUTATIONS = {
     'SRVCC-watchdog-list-isolation': ('thawSrvccLocally();\n    };', 'notifySrvccFailed();\n    };'),
     'feature-release': ('((ImsCallSessionImplBase) endpoint).close();', ''),
     'incoming-capacity-before-allocation': ('mCalls.snapshot().size() >= 2', 'mCalls.snapshot().size() >= 3'),
+    'incoming-refused-while-stopping': ('if (mRegController.isRefusingIncomingCalls()) {', 'if (false) {'),
 }
 
 
@@ -210,6 +221,7 @@ def run(source, coordinator=None):
         coordinator_path=work/'CallCoordinator.java'
         coordinator_path.write_text(COORDINATOR.read_text() if coordinator is None else coordinator)
         files += [str(coordinator_path), str(ROOT / 'src/org/hamelinports/ims/reg/OutgoingGate.java'),
+                  str(ROOT / 'src/org/hamelinports/ims/reg/Deregistration.java'),
                   str(ROOT / 'src/org/hamelinports/ims/reg/RefreshPolicy.java'),
                   str(ROOT / 'src/org/hamelinports/ims/reg/RegistrationState.java'),
                   str(ROOT / 'src/org/hamelinports/ims/reg/RegistrationSnapshot.java'),
