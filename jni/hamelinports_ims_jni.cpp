@@ -1256,7 +1256,8 @@ public:
         try {
             mHandle->removeMyBindings(/*stopRegisteringWhenDone=*/true);
         } catch (const std::exception& e) {
-            mRegHandler->onRemoveNotSent(e.what());
+            mRegHandler->onRemoveNotSent(
+                    hamelinports::maskedLogValue(e.what()).c_str());
         } catch (...) {
             mRegHandler->onRemoveNotSent("unknown exception");
         }

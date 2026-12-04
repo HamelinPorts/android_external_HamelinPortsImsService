@@ -8,7 +8,8 @@ import tempfile
 APP = Path(__file__).resolve().parents[1]
 SRC = APP / 'src/org/hamelinports/ims'
 JAVA = {
-    'ImsRegistrationController.java': ['IMS PDN props:', 'Attempting registration via', 'local IMS PDN address =', 'REGISTER failed/removed:'],
+    'ImsRegistrationController.java': ['IMS PDN props:', 'Attempting registration via', 'local IMS PDN address =', 'REGISTER failed/removed:',
+                                       'SECURITY_OFFER outcome=RESERVATION_FAILED', 'SECURITY_OFFER outcome=RESERVED_SPIS_REJECTED'],
     'HamelinPortsSmsImpl.java': ['SMSC URI domain empty', 'RP-ACK destination=', 'MO MESSAGE SIP ', 'MO SMS failed at SIP layer:'],
     'sip/SipClient.java': ['sim not ready:', 'device instance=', 'credentials subscriber=', 'getWifiBssidForPani failed:', 'getCellIdForPani failed:'],
     'sip/HamelinPortsSipStack.java': ['native bridge unavailable:'],
@@ -148,6 +149,10 @@ assert(hamelinports::maskedLogValue("")=="<empty>");
         assert result.returncode==0 or b'assert' in result.stderr.lower(), 'unexpected native failure'
         return result.returncode
 
+def raw_exception_texts(source):
+    """e.what() not wrapped in the mask: it can reach a log through any parameter."""
+    return re.findall(r'(?<!maskedLogValue\()\be\.what\(\)', source)
+
 def main():
     java = [call for name, markers in JAVA.items() for call in expressions((SRC / name).read_text(), r'Log\.[iwe]', markers)]
     native_source=(APP / 'jni/hamelinports_ims_jni.cpp').read_text()
@@ -162,13 +167,19 @@ def main():
     native += [call for call in re.findall(r'LOG[IEW]\([\s\S]*?\);',native_source)
                if 'hamelinports::maskedLogValue' in call and call not in native]
     assert 'ExceptionDescribe' not in native_source, 'raw JNI exception diagnostics remain'
+    assert not raw_exception_texts(native_source), 'raw native exception text remains'
     callback_logs=re.findall(r'LOGE\("JNI callback failed"\);',native_source)
     assert len(callback_logs)==13, 'JNI diagnostic fixture drift'
     native+=callback_logs
     helper = (SRC / 'LogPrivacy.java').read_text()
     assert java_run(java, helper) == native_run(native, diagnostics) == 0
     controls = 0
-    unchecked = diagnostics.replace('hamelinports::diagnosticHeader(name, value)', 'value')
+    unmasked_remove = native_source.replace('onRemoveNotSent(\n                    hamelinports::maskedLogValue(e.what()).c_str())',
+                                            'onRemoveNotSent(e.what())')
+    assert unmasked_remove != native_source and raw_exception_texts(unmasked_remove), 'raw de-REGISTER exception text survived'
+    print('CAUGHT raw de-REGISTER exception text')
+    controls += 1
+    unchecked =diagnostics.replace('hamelinports::diagnosticHeader(name, value)', 'value')
     assert unchecked != diagnostics and native_run(native, unchecked) != 0, 'diagnostic scrub bypass survived'
     print('CAUGHT diagnostic header scrub bypass')
     controls += 1

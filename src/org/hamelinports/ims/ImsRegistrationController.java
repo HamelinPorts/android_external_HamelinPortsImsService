@@ -22,7 +22,6 @@ import android.telephony.ims.ImsReasonInfo;
 import android.telephony.ims.stub.ImsRegistrationImplBase;
 import android.util.Log;
 
-import org.hamelinports.ims.net.IpsecHelper;
 import org.hamelinports.ims.config.IwlanFallbackPolicy;
 import org.hamelinports.ims.modem.IImsModemBridge;
 import org.hamelinports.ims.modem.ImsModemBridgeFactory;
@@ -1771,14 +1770,16 @@ public class ImsRegistrationController {
         try {
             reservation = IpsecHelper.reserveInbound(mContext, localAddr, previousOffer);
         } catch (Exception e) {
-            Log.w(TAG, "SECURITY_OFFER outcome=RESERVATION_FAILED");
+            Log.w(TAG, "SECURITY_OFFER outcome=RESERVATION_FAILED error="
+                    + e.getClass().getSimpleName());
             return false;
         }
         try {
             ueSec = ueSec.withReservedSpis(reservation.inSpi.getSpi(), reservation.inSpiS.getSpi());
         } catch (RuntimeException e) {
             reservation.close();
-            Log.w(TAG, "SECURITY_OFFER outcome=RESERVED_SPIS_REJECTED");
+            Log.w(TAG, "SECURITY_OFFER outcome=RESERVED_SPIS_REJECTED error="
+                    + e.getClass().getSimpleName());
             return false;
         }
         mSecurityOffer = ueSec;
